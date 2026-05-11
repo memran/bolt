@@ -1,0 +1,28 @@
+[package]
+name = "bolt-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Axum HTTP server and Lua dispatch for Bolt"
+
+[dependencies]
+bolt-core = { path = "../bolt-core" }
+bolt-lua = { path = "../bolt-lua" }
+bolt-view = { path = "../bolt-view" }
+bolt-db = { path = "../bolt-db" }
+axum.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+hyper.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+mlua.workspace = true
+dotenvy.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+uuid.workspace = true
