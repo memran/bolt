@@ -59,7 +59,12 @@ try {
 
   try {
     $sums = Invoke-WebRequest -UseBasicParsing -Uri $ChecksumUrl
-    $line = $sums.Content -split "\r?\n" |
+    $sumsText = if ($sums.Content -is [byte[]]) {
+      [Text.Encoding]::UTF8.GetString($sums.Content)
+    } else {
+      [string]$sums.Content
+    }
+    $line = $sumsText -split "\r?\n" |
       Where-Object { $_ -match "\s+\*?$([regex]::Escape($Asset))$" } |
       Select-Object -First 1
 
