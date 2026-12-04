@@ -21,6 +21,7 @@
 
   const tabs = Array.from(document.querySelectorAll(".os-tab"));
   const panes = Array.from(document.querySelectorAll(".install-pane"));
+  const quickstart = document.querySelector("[data-quickstart]");
 
   const selectOS = (os) => {
     tabs.forEach((tab) => {
@@ -32,6 +33,10 @@
     panes.forEach((pane) => {
       pane.hidden = pane.dataset.pane !== os;
     });
+    if (quickstart) {
+      quickstart.textContent =
+        os === "windows" ? quickstart.dataset.quickstartWindows : quickstart.dataset.quickstartUnix;
+    }
   };
 
   tabs.forEach((tab, index) => {
