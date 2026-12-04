@@ -1,0 +1,129 @@
+{% extends "layouts/base.html" %}
+{% import "components/views-macros.html" as ui %}
+{% block content %}
+<main class="relative min-h-screen overflow-hidden">
+  <div class="absolute inset-0 -z-10 bg-[radial-gradient(circle_at_top,_rgba(74,158,255,0.16),_transparent_28%),radial-gradient(circle_at_bottom_right,_rgba(34,197,94,0.08),_transparent_24%)] dark:bg-[radial-gradient(circle_at_top,_rgba(74,158,255,0.20),_transparent_30%),radial-gradient(circle_at_bottom_right,_rgba(34,197,94,0.10),_transparent_26%),linear-gradient(180deg,_#020617_0%,_#0f172a_55%,_#020617_100%)]"></div>
+
+  <div class="mx-auto flex min-h-screen w-full max-w-6xl items-center justify-center px-4 py-8 sm:px-6 lg:px-8">
+    <section class="w-full rounded-[2rem] border border-slate-200/80 bg-white/85 p-6 shadow-[0_30px_90px_rgba(15,23,42,0.10)] backdrop-blur dark:border-white/10 dark:bg-slate-900/70 dark:shadow-[0_30px_90px_rgba(0,0,0,0.30)] sm:p-8 lg:p-10">
+      <div class="flex flex-col gap-8">
+        <header class="flex flex-col gap-4 border-b border-slate-200 pb-5 dark:border-white/10 sm:flex-row sm:items-center sm:justify-between">
+          <div class="space-y-2">
+            <p class="text-sm font-medium uppercase tracking-[0.3em] text-bolt-700 dark:text-bolt-200">Bolt Framework</p>
+            <h1 class="text-3xl font-semibold tracking-tight text-slate-950 dark:text-white sm:text-4xl">Views demo</h1>
+            <p class="max-w-2xl text-sm leading-6 text-slate-600 dark:text-slate-300 sm:text-base">
+              A Tera example that shows template extension, macro imports, and filters in one page.
+            </p>
+          </div>
+
+          <div class="flex items-center gap-3">
+            <button
+              type="button"
+              id="theme-toggle"
+              class="inline-flex items-center justify-center rounded-full border border-slate-200 bg-slate-50 px-4 py-2 text-sm font-medium text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200 dark:hover:border-bolt-300/40 dark:hover:bg-white/10 dark:hover:text-white"
+            >
+              Toggle theme
+            </button>
+            <a
+              href="/"
+              class="inline-flex items-center justify-center rounded-full border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200 dark:hover:border-bolt-300/40 dark:hover:bg-white/10 dark:hover:text-white"
+            >
+              Back home
+            </a>
+          </div>
+        </header>
+
+        <div class="grid gap-8 lg:grid-cols-[1.05fr_0.95fr] lg:items-start">
+          <div class="space-y-6">
+            <div class="inline-flex items-center gap-2 rounded-full border border-bolt-500/15 bg-bolt-500/5 px-4 py-2 text-sm text-bolt-700 dark:border-bolt-300/20 dark:bg-bolt-400/10 dark:text-bolt-100">
+              <span class="h-2 w-2 rounded-full bg-bolt-500"></span>
+              {{ ui::pill(label="extends + macros + filters", tone="bolt") }}
+            </div>
+
+            <div class="space-y-4">
+              <p class="max-w-xl text-base leading-7 text-slate-600 dark:text-slate-300 sm:text-lg">
+                This page extends <code class="rounded bg-slate-100 px-1.5 py-0.5 text-slate-800 dark:bg-white/10 dark:text-slate-100">layouts/base.html</code>,
+                imports a macro file, and uses built-in filters such as <code class="rounded bg-slate-100 px-1.5 py-0.5 text-slate-800 dark:bg-white/10 dark:text-slate-100">upper</code>,
+                <code class="rounded bg-slate-100 px-1.5 py-0.5 text-slate-800 dark:bg-white/10 dark:text-slate-100">lower</code>,
+                <code class="rounded bg-slate-100 px-1.5 py-0.5 text-slate-800 dark:bg-white/10 dark:text-slate-100">default</code>,
+                a custom Lua filter with named arguments, and a custom Lua function.
+              </p>
+
+              <div class="grid gap-3 sm:grid-cols-2">
+                {{ ui::stat(label="Base template", value="layouts/base.html") }}
+                {{ ui::stat(label="Imported macro file", value="components/views-macros.html") }}
+                {{ ui::stat(label="Filtered title", value=data.filtered_title) }}
+                {{ ui::stat(label="Fallback value", value=data.fallback_value) }}
+                {{ ui::stat(label="Custom filter", value=data.custom_headline | business_headline) }}
+                {{ ui::stat(label="Arg filter", value=data.custom_headline | headline_prefix(prefix=data.headline_prefix)) }}
+                {{ ui::stat(label="Custom function", value=headline_banner(text=data.banner_text, prefix=data.headline_prefix)) }}
+              </div>
+            </div>
+
+            <div class="rounded-[1.75rem] border border-slate-200 bg-slate-50 p-5 dark:border-white/10 dark:bg-slate-950/60 sm:p-6">
+              <div class="flex items-center justify-between">
+                <p class="text-sm font-semibold uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Rendered template output</p>
+                {{ ui::pill(label="live example", tone="bolt") }}
+              </div>
+
+              <div class="mt-4 space-y-3">
+                <h2 class="text-2xl font-semibold text-slate-950 dark:text-white">{{ data.product_name | upper }}</h2>
+                <p class="text-sm leading-6 text-slate-600 dark:text-slate-300">{{ data.subtitle | trim | lower }}</p>
+                <p class="text-sm leading-6 text-slate-600 dark:text-slate-300">{{ data.optional_text | default(value="No extra copy provided") }}</p>
+                <div class="flex flex-wrap gap-2">
+                  {{ ui::pill(label=data.channel_label, tone="bolt") }}
+                  {{ ui::pill(label=data.release_label) }}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <aside class="rounded-[1.75rem] border border-slate-200 bg-slate-50 p-5 dark:border-white/10 dark:bg-slate-950/60 sm:p-6">
+            <div class="flex items-center justify-between">
+              <p class="text-sm font-semibold uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Template snippets</p>
+              {{ ui::pill(label="Tera", tone="bolt") }}
+            </div>
+
+            <div class="mt-5 space-y-4">
+              <div>
+                <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Extension</p>
+                <pre class="mt-2 overflow-auto rounded-2xl border border-slate-200 bg-white p-4 text-xs leading-6 text-slate-700 dark:border-white/10 dark:bg-white/5 dark:text-slate-200">{% raw %}{% extends "layouts/base.html" %}{% endraw %}</pre>
+              </div>
+              <div>
+                <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Macros</p>
+                <pre class="mt-2 overflow-auto rounded-2xl border border-slate-200 bg-white p-4 text-xs leading-6 text-slate-700 dark:border-white/10 dark:bg-white/5 dark:text-slate-200">{% raw %}{% import "components/views-macros.html" as ui %}{% endraw %}</pre>
+              </div>
+              <div>
+                <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Filters</p>
+                <pre class="mt-2 overflow-auto rounded-2xl border border-slate-200 bg-white p-4 text-xs leading-6 text-slate-700 dark:border-white/10 dark:bg-white/5 dark:text-slate-200">{% raw %}{{ title | upper }}
+{{ subtitle | trim | lower }}
+{{ value | default(value="fallback") }}
+{{ custom_headline | business_headline }}
+{{ custom_headline | headline_prefix(prefix="Bolt: ") }}
+{{ headline_banner(text="fast business templates", prefix="Bolt: ") }}{% endraw %}</pre>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+  </div>
+</main>
+
+<script>
+  (() => {
+    const button = document.getElementById("theme-toggle");
+    if (!button) return;
+
+    const applyTheme = (theme) => {
+      document.documentElement.classList.toggle("dark", theme === "dark");
+      localStorage.setItem("bolt-theme", theme);
+    };
+
+    button.addEventListener("click", () => {
+      const next = document.documentElement.classList.contains("dark") ? "light" : "dark";
+      applyTheme(next);
+    });
+  })();
+</script>
+{% endblock %}

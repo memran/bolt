@@ -26,3 +26,4 @@ dotenvy.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 uuid.workspace = true
+sqlx.workspace = true

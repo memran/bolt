@@ -1,0 +1,52 @@
+[app]
+name = "hello-world"
+env = "prod"
+
+[server]
+host = "127.0.0.1"
+port = 3000
+workers = 4
+benchmark = false
+trace_http = false
+zero_lua_ping = true
+
+[lua]
+vm_per_worker = true
+preload = true
+hot_reload = false
+max_execution_ms = 50
+request_dump = false
+pretty_stack = true
+
+[session]
+driver = "memory" # memory, sqlite, postgres, redis
+cookie_name = "bolt_session"
+lifetime_minutes = 120
+secure = true
+http_only = true
+same_site = "Lax"
+
+[cache]
+driver = "redis"
+url_env = "REDIS_URL"
+namespace = "bolt:cache"
+default_ttl_seconds = 3600
+
+[database]
+driver = "sqlite"
+url_env = "DATABASE_URL"
+pool_size = 128
+
+[views]
+path = "resources/views"
+
+[logging]
+filter = "off"
+format = "plain"
+file = "storage/logs/bolt.log"
+rotate_max_bytes = 10485760
+redact = ["password", "token", "secret"]
+
+[static]
+prefix = "/assets"
+dir = "public"

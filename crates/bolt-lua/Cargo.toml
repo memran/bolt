@@ -1,0 +1,34 @@
+[package]
+name = "bolt-lua"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lua runtime, sandbox, and Bolt APIs (mlua)"
+
+[dependencies]
+bolt-core = { path = "../bolt-core" }
+bolt-db = { path = "../bolt-db" }
+bolt-view = { path = "../bolt-view" }
+mlua.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+regex.workspace = true
+uuid.workspace = true
+once_cell.workspace = true
+axum.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+mime_guess.workspace = true
+matchit.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+tera.workspace = true
+parking_lot.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
+redis.workspace = true

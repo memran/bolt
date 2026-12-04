@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en" class="scroll-smooth">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ data.title | default(value="Bolt") }}</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+      tailwind.config = {
+        darkMode: "class",
+        theme: {
+          extend: {
+            colors: {
+              bolt: {
+                50: "#eef7ff",
+                100: "#d9edff",
+                200: "#b9dcff",
+                300: "#84c2ff",
+                400: "#4a9eff",
+                500: "#1f78ff",
+                600: "#125de6",
+                700: "#1148b8",
+                800: "#123a91",
+                900: "#0f2f73"
+              }
+            },
+            boxShadow: {
+              glow: "0 0 0 1px rgba(74, 158, 255, 0.18), 0 24px 70px rgba(17, 72, 184, 0.24)"
+            }
+          }
+        }
+      }
+    </script>
+    <script>
+      (() => {
+        const stored = localStorage.getItem("bolt-theme");
+        const preferredDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+        const useDark = stored ? stored === "dark" : preferredDark;
+        document.documentElement.classList.toggle("dark", useDark);
+      })();
+    </script>
+    <link rel="stylesheet" href="/assets/css/app.css">
+</head>
+<body class="bg-slate-50 text-slate-900 antialiased transition-colors duration-300 dark:bg-slate-950 dark:text-slate-100">
+    {% block content %}{% endblock %}
+</body>
+</html>

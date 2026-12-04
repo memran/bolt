@@ -1,0 +1,13 @@
+[package]
+name = "bolt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bolt — embeddable entrypoint for Bolt Lua applications"
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+bolt-http = { path = "../bolt-http" }
+tokio.workspace = true
+anyhow.workspace = true

@@ -1,0 +1,249 @@
+{% extends "layouts/base.html" %} {% block content %}
+<main class="relative min-h-screen overflow-hidden">
+  <div class="absolute inset-0 -z-10 bg-[radial-gradient(circle_at_top,_rgba(74,158,255,0.16),_transparent_28%),radial-gradient(circle_at_bottom_right,_rgba(34,197,94,0.08),_transparent_24%)] dark:bg-[radial-gradient(circle_at_top,_rgba(74,158,255,0.20),_transparent_30%),radial-gradient(circle_at_bottom_right,_rgba(34,197,94,0.10),_transparent_26%),linear-gradient(180deg,_#020617_0%,_#0f172a_55%,_#020617_100%)]"></div>
+
+  <div class="mx-auto flex min-h-screen w-full max-w-6xl items-center justify-center px-4 py-8 sm:px-6 lg:px-8">
+    <section class="w-full max-w-5xl rounded-[2rem] border border-slate-200/80 bg-white/85 p-6 shadow-[0_30px_90px_rgba(15,23,42,0.10)] backdrop-blur dark:border-white/10 dark:bg-slate-900/70 dark:shadow-[0_30px_90px_rgba(0,0,0,0.30)] sm:p-8 lg:p-10">
+      <div class="flex flex-col gap-8">
+        <header class="flex flex-col gap-4 border-b border-slate-200 pb-5 dark:border-white/10 sm:flex-row sm:items-center sm:justify-between">
+            <div class="flex items-center gap-3">
+              <div class="flex h-11 w-11 items-center justify-center rounded-2xl bg-bolt-500/10 ring-1 ring-bolt-500/20 dark:bg-bolt-400/10 dark:ring-bolt-300/20">
+                <span class="text-lg font-semibold text-bolt-700 dark:text-bolt-100">B</span>
+              </div>
+              <div>
+              <p class="text-sm font-medium uppercase tracking-[0.3em] text-bolt-700 dark:text-bolt-200">Bolt Framework</p>
+              <p class="text-sm text-slate-600 dark:text-slate-400">Rust-powered business web application engine</p>
+              </div>
+            </div>
+
+          <div class="flex items-center gap-3">
+            <button
+              type="button"
+              id="theme-toggle"
+              class="inline-flex items-center justify-center rounded-full border border-slate-200 bg-slate-50 px-4 py-2 text-sm font-medium text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200 dark:hover:border-bolt-300/40 dark:hover:bg-white/10 dark:hover:text-white"
+            >
+              Toggle theme
+            </button>
+            <a
+              href="/hello/Ada"
+              class="inline-flex items-center justify-center rounded-full bg-bolt-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-bolt-500"
+            >
+              Try route
+            </a>
+          </div>
+        </header>
+
+        <div class="grid gap-8 lg:grid-cols-[1.05fr_0.95fr] lg:items-center">
+          <div class="space-y-6">
+            <div class="inline-flex items-center gap-2 rounded-full border border-bolt-500/15 bg-bolt-500/5 px-4 py-2 text-sm text-bolt-700 dark:border-bolt-300/20 dark:bg-bolt-400/10 dark:text-bolt-100">
+              <span class="h-2 w-2 rounded-full bg-bolt-500"></span>
+              Built for developers
+            </div>
+
+            <div class="space-y-4">
+              <h1 class="max-w-2xl text-4xl font-semibold tracking-tight text-slate-950 dark:text-white sm:text-5xl lg:text-6xl">
+                Rust handles infrastructure. Lua handles business logic.
+              </h1>
+              <p class="max-w-xl text-base leading-7 text-slate-600 dark:text-slate-300 sm:text-lg">
+                Bolt is a Rust-powered business web application engine. You get Rust performance without Rust rebuilds for every business change.
+              </p>
+            </div>
+
+            <p class="max-w-xl text-sm leading-6 text-slate-500 dark:text-slate-400 sm:text-base">
+              Hello from <span class="font-medium text-slate-900 dark:text-slate-100">{{ data.greeting }}</span>.
+              Bolt keeps the runtime small, fast, and adaptable with routing, sessions, views, storage, uploads, logging, and safe defaults.
+            </p>
+
+            <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+              <a
+                href="/hello/Ada"
+                class="flex min-h-14 items-center justify-center rounded-2xl bg-bolt-600 px-5 py-3 text-sm font-semibold text-white shadow-[0_12px_30px_rgba(18,93,230,0.18)] transition hover:bg-bolt-500"
+              >
+                Explore routes
+              </a>
+              <a
+                href="/api/ping"
+                class="flex min-h-14 items-center justify-center rounded-2xl border border-slate-200 bg-white px-5 py-3 text-sm font-semibold text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200 dark:hover:border-bolt-300/40 dark:hover:bg-white/10 dark:hover:text-white"
+              >
+                View API
+              </a>
+              <a
+                href="/file-api"
+                class="flex min-h-14 items-center justify-center rounded-2xl border border-slate-200 bg-white px-5 py-3 text-sm font-semibold text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200 dark:hover:border-bolt-300/40 dark:hover:bg-white/10 dark:hover:text-white"
+              >
+                File API page
+              </a>
+              <a
+                href="/views-demo"
+                class="flex min-h-14 items-center justify-center rounded-2xl border border-slate-200 bg-white px-5 py-3 text-sm font-semibold text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200 dark:hover:border-bolt-300/40 dark:hover:bg-white/10 dark:hover:text-white"
+              >
+                Views demo
+              </a>
+              <a
+                href="/cache-demo"
+                class="flex min-h-14 items-center justify-center rounded-2xl border border-slate-200 bg-white px-5 py-3 text-sm font-semibold text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200 dark:hover:border-bolt-300/40 dark:hover:bg-white/10 dark:hover:text-white"
+              >
+                Cache demo
+              </a>
+              <a
+                href="/benchmark"
+                class="flex min-h-14 items-center justify-center rounded-2xl border border-slate-200 bg-white px-5 py-3 text-sm font-semibold text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200 dark:hover:border-bolt-300/40 dark:hover:bg-white/10 dark:hover:text-white"
+              >
+                Benchmark suite
+              </a>
+              <a
+                href="/metrics-dashboard"
+                class="flex min-h-14 items-center justify-center rounded-2xl border border-slate-200 bg-white px-5 py-3 text-sm font-semibold text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200 dark:hover:border-bolt-300/40 dark:hover:bg-white/10 dark:hover:text-white"
+              >
+                Metrics dashboard
+              </a>
+              <a
+                href="/session-demo"
+                class="flex min-h-14 items-center justify-center rounded-2xl border border-slate-200 bg-white px-5 py-3 text-sm font-semibold text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200 dark:hover:border-bolt-300/40 dark:hover:bg-white/10 dark:hover:text-white"
+              >
+                Session demo
+              </a>
+            </div>
+
+            <div class="grid gap-3 sm:grid-cols-3">
+              <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+                <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Routing</p>
+                <p class="mt-2 text-sm text-slate-700 dark:text-slate-200">Params, middleware, named routes.</p>
+              </div>
+              <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+                <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Runtime</p>
+                <p class="mt-2 text-sm text-slate-700 dark:text-slate-200">Rust owns the infrastructure layer.</p>
+              </div>
+              <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+                <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">DX</p>
+                <p class="mt-2 text-sm text-slate-700 dark:text-slate-200">Lua keeps business changes fast.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="rounded-[1.75rem] border border-slate-200 bg-slate-50 p-5 dark:border-white/10 dark:bg-slate-950/60 sm:p-6">
+            <div class="flex items-center justify-between">
+                <p class="text-sm font-semibold uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">What ships</p>
+              <span class="rounded-full border border-emerald-500/20 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-700 dark:text-emerald-300">Live</span>
+            </div>
+
+            <div class="mt-6 space-y-4">
+              <a
+                href="/hello/Ada"
+                class="group flex items-center justify-between rounded-2xl border border-slate-200 bg-white px-4 py-4 transition hover:border-bolt-300/40 hover:bg-bolt-50 dark:border-white/10 dark:bg-white/5 dark:hover:border-bolt-300/40 dark:hover:bg-white/10"
+              >
+                <div>
+                  <p class="text-sm font-medium text-slate-950 dark:text-white">/hello/Ada</p>
+                  <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">Dynamic route for business workflows.</p>
+                </div>
+                <span class="text-sm text-bolt-700 transition group-hover:translate-x-1 dark:text-bolt-200">Open</span>
+              </a>
+
+              <a
+                href="/api/ping"
+                class="group flex items-center justify-between rounded-2xl border border-slate-200 bg-white px-4 py-4 transition hover:border-bolt-300/40 hover:bg-bolt-50 dark:border-white/10 dark:bg-white/5 dark:hover:border-bolt-300/40 dark:hover:bg-white/10"
+              >
+                <div>
+                  <p class="text-sm font-medium text-slate-950 dark:text-white">/api/ping</p>
+                  <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">JSON endpoint for services and apps.</p>
+                </div>
+                <span class="text-sm text-bolt-700 transition group-hover:translate-x-1 dark:text-bolt-200">Open</span>
+              </a>
+
+              <a
+                href="/cache-demo"
+                class="group flex items-center justify-between rounded-2xl border border-slate-200 bg-white px-4 py-4 transition hover:border-bolt-300/40 hover:bg-bolt-50 dark:border-white/10 dark:bg-white/5 dark:hover:border-bolt-300/40 dark:hover:bg-white/10"
+              >
+                <div>
+                  <p class="text-sm font-medium text-slate-950 dark:text-white">/cache-demo</p>
+                  <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">Memory or Redis cache example.</p>
+                </div>
+                <span class="text-sm text-bolt-700 transition group-hover:translate-x-1 dark:text-bolt-200">Open</span>
+              </a>
+
+              <div class="rounded-2xl border border-slate-200 bg-white p-4 dark:border-white/10 dark:bg-slate-950/70">
+                <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-500">Enterprise ready</p>
+                <p class="mt-2 text-sm leading-6 text-slate-600 dark:text-slate-300">
+                  Sessions, uploads, logging, and secure defaults are built into the stack so teams can change business logic without rebuilding the infrastructure.
+                </p>
+
+                <form action="/upload" method="post" enctype="multipart/form-data" class="mt-4 grid gap-3">
+                  <label class="grid gap-2 text-sm text-slate-600 dark:text-slate-300">
+                    Avatar
+                    <input
+                      type="file"
+                      name="avatar"
+                      id="avatar"
+                      accept="image/*"
+                      class="block w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-700 file:mr-4 file:rounded-full file:border-0 file:bg-bolt-600 file:px-4 file:py-2 file:text-sm file:font-semibold file:text-white hover:file:bg-bolt-500 dark:border-white/10 dark:bg-white/5 dark:text-slate-200"
+                    />
+                  </label>
+                  <button
+                    type="submit"
+                    class="inline-flex w-fit items-center justify-center rounded-full bg-bolt-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-bolt-500"
+                  >
+                    Upload
+                  </button>
+                </form>
+              </div>
+
+            </div>
+          </div>
+        </div>
+
+        <div class="border-t border-slate-200 pt-6 dark:border-white/10">
+          <div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+            <div>
+              <p class="text-sm font-semibold uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Helper examples</p>
+              <p class="mt-2 text-sm text-slate-600 dark:text-slate-300">One page per helper family, each with a focused Lua sample.</p>
+            </div>
+            <a
+              href="/helpers/arr"
+              class="inline-flex items-center justify-center rounded-full border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200 dark:hover:border-bolt-300/40 dark:hover:bg-white/10 dark:hover:text-white"
+            >
+              Start with Arr
+            </a>
+          </div>
+
+          <div class="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            <a href="/helpers/arr" class="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200">Arr</a>
+            <a href="/helpers/str" class="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200">Str</a>
+            <a href="/helpers/collection" class="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200">Collection</a>
+            <a href="/helpers/security" class="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200">Security</a>
+            <a href="/helpers/url" class="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200">Url</a>
+            <a href="/helpers/number" class="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200">Number</a>
+            <a href="/helpers/date" class="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200">Date</a>
+            <a href="/helpers/validation" class="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200">Validation</a>
+            <a href="/helpers/finder" class="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200">Finder</a>
+            <a href="/helpers/http" class="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200">Http</a>
+            <a href="/views-demo" class="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200">Views demo</a>
+            <a href="/benchmark" class="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200">Benchmark suite</a>
+            <a href="/metrics-dashboard" class="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200">Metrics dashboard</a>
+            <a href="/session-demo" class="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200">Session demo</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+</main>
+
+<script>
+  (() => {
+    const button = document.getElementById("theme-toggle");
+    if (!button) return;
+
+    const applyTheme = (theme) => {
+      document.documentElement.classList.toggle("dark", theme === "dark");
+      localStorage.setItem("bolt-theme", theme);
+    };
+
+    button.addEventListener("click", () => {
+      const next = document.documentElement.classList.contains("dark") ? "light" : "dark";
+      applyTheme(next);
+    });
+  })();
+
+  (() => {
+  })();
+</script>
+{% endblock %}

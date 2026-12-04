@@ -1,0 +1,10 @@
+[package]
+name = "bolt-dev"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Filesystem watching for Bolt dev mode"
+
+[dependencies]
+anyhow.workspace = true
+notify.workspace = true

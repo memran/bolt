@@ -3,20 +3,25 @@
 mod response;
 mod session;
 
-use crate::session::SessionContext;
-use axum::extract::OriginalUri;
+use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::IntoResponse;
 use axum::Router;
-use bolt_core::{AppConfig, BoltError};
+use bolt_core::{
+    logging, AppConfig, BoltError, BoltMetrics, SessionDriver as CoreSessionDriver,
+    SessionSection as CoreSessionSection,
+};
 use bolt_db::DbPool;
-use bolt_lua::{run_handler_chain, LuaRuntime, LuaRuntimePool, RouteMethod};
+use bolt_lua::{run_handler_chain, CacheStore, LuaRuntimePool, RouteMethod};
 use bolt_view::ViewEngine;
 use mlua::{Function, Lua, LuaSerdeExt, String as LuaString, Table, Value};
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tower::service_fn;
 use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
@@ -26,23 +31,36 @@ pub struct AppState {
     pub config: Arc<AppConfig>,
     pub root: PathBuf,
     pub lua: Arc<LuaRuntimePool>,
+    pub metrics: Arc<BoltMetrics>,
     pub view: Arc<ViewEngine>,
     pub db: Option<Arc<DbPool>>,
+    pub session: Option<crate::session::SessionRuntime>,
     pub dev: bool,
 }
 
-pub async fn run_from_cwd(dev: bool) -> Result<(), BoltError> {
+pub async fn run_from_cwd(dev: bool, profile: Option<&str>) -> Result<(), BoltError> {
     let cwd = std::env::current_dir()
         .map_err(|e| BoltError::io(e).with_context("read current working directory"))?;
-    run_project(cwd, dev).await
+    run_project(cwd, dev, profile).await
 }
 
-pub async fn run_project(root: PathBuf, dev: bool) -> Result<(), BoltError> {
+pub async fn run_project(root: PathBuf, dev: bool, profile: Option<&str>) -> Result<(), BoltError> {
     let _ = dotenvy::dotenv();
-    let cfg_path = root.join("bolt.toml");
+    let cfg_path = bolt_core::config_path_for_root(&root, profile);
     let config = AppConfig::load_from_path(&cfg_path)
         .map_err(|e| e.with_context(format!("load {}", cfg_path.display())))?;
-    let config = Arc::new(config);
+    let mut runtime_config = config.clone();
+    if runtime_config.server.benchmark {
+        runtime_config.server.trace_http = false;
+        runtime_config.server.zero_lua_ping = true;
+        runtime_config.logging.filter = "off".into();
+        runtime_config.lua.hot_reload = false;
+        runtime_config.lua.request_dump = false;
+        runtime_config.lua.pretty_stack = false;
+    }
+    logging::init(&root, Some(&runtime_config.logging))
+        .map_err(|e| BoltError::io(e).with_context("initialize logging"))?;
+    let config = Arc::new(runtime_config.clone());
     let dev = dev || config.app.env.eq_ignore_ascii_case("dev");
 
     let views_dir = root.join(&config.views.path);
@@ -59,32 +77,131 @@ pub async fn run_project(root: PathBuf, dev: bool) -> Result<(), BoltError> {
         })?,
     );
 
+    let workers = config.server.workers.resolve();
     let db = DbPool::try_connect(config.as_ref()).await;
+    let metrics = BoltMetrics::new();
+    let cache = match CacheStore::from_section(&config.cache, workers) {
+        Ok(cache) => Arc::new(cache),
+        Err(err) => {
+            tracing::warn!(
+                target = "bolt.cache",
+                error = %err,
+                "cache backend unavailable, using in-memory cache"
+            );
+            let mut fallback = config.cache.clone();
+            fallback.driver = bolt_core::CacheDriver::Memory;
+            Arc::new(
+                CacheStore::from_section_with_metrics(&fallback, metrics.clone(), workers)
+                    .expect("memory cache fallback"),
+            )
+        }
+    };
 
-    let pool_size = config.server.workers.unwrap_or_else(|| {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-    });
-    let lua_pool = LuaRuntimePool::new(pool_size, root.clone(), view.clone(), db.clone())
-        .map_err(|e| BoltError::lua(e).with_context("initialize Lua runtime pool"))?;
+    let lua_pool_size = if config.lua.vm_per_worker { workers } else { 1 };
+    let lua_pool = LuaRuntimePool::new_with_metrics(
+        lua_pool_size,
+        root.clone(),
+        view.clone(),
+        db.clone(),
+        metrics.clone(),
+        cache.clone(),
+    )
+    .map_err(|e| BoltError::lua(e).with_context("initialize Lua runtime pool"))?;
     lua_pool
         .bootstrap(&root.join("app").join("app.lua"))
+        .await
         .map_err(|e| BoltError::lua(e).with_context("load app/app.lua"))?;
+    metrics.set_worker_count(workers);
+    metrics.set_lua_vm_count(lua_pool.len());
+
+    let session = {
+        let app_env = runtime_config.app.env.clone();
+        let session_cfg = runtime_config
+            .session
+            .clone()
+            .unwrap_or_else(|| CoreSessionSection {
+                driver: if app_env.eq_ignore_ascii_case("dev") {
+                    CoreSessionDriver::Memory
+                } else {
+                    CoreSessionDriver::Sqlite
+                },
+                cookie_name: "bolt_session".to_string(),
+                lifetime_minutes: 120,
+                secure: !app_env.eq_ignore_ascii_case("dev"),
+                http_only: true,
+                same_site: "Lax".to_string(),
+            });
+        let store = match session_cfg.driver {
+            CoreSessionDriver::Memory => {
+                crate::session::SessionStore::new_memory(root.clone(), session_cfg.lifetime_minutes)
+            }
+            CoreSessionDriver::Sqlite => match crate::session::SessionStore::new_sqlite(
+                root.clone(),
+                session_cfg.lifetime_minutes,
+            )
+            .await
+            {
+                Ok(store) => store,
+                Err(err) => {
+                    tracing::warn!(
+                        target = "bolt.session",
+                        error = %err,
+                        "sqlite session store unavailable, using in-memory sessions"
+                    );
+                    crate::session::SessionStore::new_memory(
+                        root.clone(),
+                        session_cfg.lifetime_minutes,
+                    )
+                }
+            },
+            CoreSessionDriver::Postgres | CoreSessionDriver::Redis => {
+                tracing::warn!(
+                    target = "bolt.session",
+                    driver = ?session_cfg.driver,
+                    "session backend not implemented yet, using in-memory sessions"
+                );
+                crate::session::SessionStore::new_memory(
+                    root.clone(),
+                    session_cfg.lifetime_minutes,
+                )
+            }
+        };
+        let _ = store.cleanup_expired().await;
+        Some(crate::session::SessionRuntime {
+            config: crate::session::SessionConfig {
+                cookie_name: session_cfg.cookie_name,
+                lifetime_minutes: session_cfg.lifetime_minutes,
+                secure: session_cfg.secure,
+                http_only: session_cfg.http_only,
+                same_site: session_cfg.same_site,
+            },
+            store,
+        })
+    };
 
     let port = lua_pool.read_serve_port().unwrap_or(config.server.port);
     let host = config.server.host.clone();
+    let trace_http = config.server.trace_http;
+    let zero_lua_ping = config.server.zero_lua_ping;
 
     let state = AppState {
         config,
         root,
         lua: Arc::new(lua_pool),
+        metrics,
         view,
         db,
+        session,
         dev,
     };
 
-    let app = build_router(state.clone(), static_dir, static_prefix);
+    let app = build_router(
+        state.clone(),
+        static_dir,
+        static_prefix,
+        trace_http,
+        zero_lua_ping,
+    );
 
     let addr: SocketAddr = format!("{host}:{port}").parse().map_err(|e| {
         BoltError::io(e).with_context(format!("invalid listen address {host}:{port}"))
@@ -99,15 +216,35 @@ pub async fn run_project(root: PathBuf, dev: bool) -> Result<(), BoltError> {
     Ok(())
 }
 
-fn build_router(state: AppState, static_dir: PathBuf, static_prefix: String) -> Router {
+fn build_router(
+    state: AppState,
+    static_dir: PathBuf,
+    static_prefix: String,
+    trace_http: bool,
+    zero_lua_ping: bool,
+) -> Router {
     let nest_path = static_prefix.trim_end_matches('/').to_string();
     let static_router = Router::new().nest_service(nest_path.as_str(), ServeDir::new(static_dir));
 
-    let api = Router::new()
-        .fallback(axum::routing::any(handler_dispatch))
-        .with_state(state);
+    let mut api = Router::new();
+    if zero_lua_ping {
+        api = api.route("/api/ping", axum::routing::get(benchmark_ping));
+    }
+    api = api.route("/db-rust", axum::routing::get(benchmark_db_rust));
+    api = api.route("/__bolt/metrics", axum::routing::get(metrics_handler));
+    api = api.route("/__bolt/health", axum::routing::get(health_handler));
+    let fallback_state = state.clone();
+    let fallback = service_fn(move |request: axum::extract::Request| {
+        let state = fallback_state.clone();
+        async move { Ok::<_, Infallible>(handler_dispatch_with_state(state, request).await) }
+    });
+    let api = api.fallback_service(fallback).with_state(state);
 
-    let router = static_router.merge(api).layer(TraceLayer::new_for_http());
+    let router = if trace_http {
+        static_router.merge(api).layer(TraceLayer::new_for_http())
+    } else {
+        static_router.merge(api)
+    };
     router
         .layer(SetResponseHeaderLayer::if_not_present(
             HeaderName::from_static("x-content-type-options"),
@@ -135,13 +272,110 @@ fn build_router(state: AppState, static_dir: PathBuf, static_prefix: String) -> 
         ))
 }
 
-async fn handler_dispatch(
-    axum::extract::State(state): axum::extract::State<AppState>,
-    method: Method,
-    OriginalUri(original): OriginalUri,
-    headers: HeaderMap,
-    body: axum::body::Body,
+async fn benchmark_ping(State(state): State<AppState>) -> axum::response::Response {
+    state.metrics.record_request();
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::json!({
+            "ok": true,
+            "message": "pong",
+            "source": "rust",
+        })
+        .to_string(),
+    )
+        .into_response()
+}
+
+async fn benchmark_db_rust(State(state): State<AppState>) -> axum::response::Response {
+    state.metrics.record_request();
+
+    let Some(db) = state.db.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CONTENT_TYPE, "application/json")],
+            serde_json::json!({
+                "ok": false,
+                "layer": "db",
+                "source": "rust",
+                "error": "database not configured",
+            })
+            .to_string(),
+        )
+            .into_response();
+    };
+
+    let metrics = state.metrics.clone();
+    match db
+        .query_one_json_with_metrics(&metrics, "SELECT '1' AS value", &[])
+        .await
+    {
+        Ok(row) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            serde_json::json!({
+                "ok": true,
+                "layer": "db",
+                "source": "rust",
+                "driver": db.driver(),
+                "value": row.and_then(|value| value.get("value").cloned()),
+            })
+            .to_string(),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CONTENT_TYPE, "application/json")],
+            serde_json::json!({
+                "ok": false,
+                "layer": "db",
+                "source": "rust",
+                "driver": db.driver(),
+                "error": error.to_string(),
+            })
+            .to_string(),
+        )
+            .into_response(),
+    }
+}
+
+async fn metrics_handler(State(state): State<AppState>) -> axum::response::Response {
+    let snapshot = state.metrics.snapshot();
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::to_string(&snapshot)
+            .unwrap_or_else(|_| "{\"error\":\"metrics unavailable\"}".into()),
+    )
+        .into_response()
+}
+
+async fn health_handler(State(state): State<AppState>) -> axum::response::Response {
+    let workers = state.metrics.worker_count();
+    let lua_vms = state.metrics.lua_vm_count();
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::json!({
+            "ok": true,
+            "status": "healthy",
+            "workers": workers,
+            "lua_vms": lua_vms,
+        })
+        .to_string(),
+    )
+        .into_response()
+}
+
+async fn handler_dispatch_with_state(
+    state: AppState,
+    request: axum::extract::Request,
 ) -> axum::response::Response {
+    state.metrics.record_request();
+    let (parts, body) = request.into_parts();
+    let method = parts.method;
+    let original = parts.uri;
+    let headers = parts.headers;
     let rm = match method.clone() {
         Method::GET => RouteMethod::Get,
         Method::POST => RouteMethod::Post,
@@ -160,7 +394,7 @@ async fn handler_dispatch(
     let wants_html = accepts_html(&headers);
     match dispatch_request(&state, method, rm, original, headers, body, wants_html).await {
         Ok(resp) => resp,
-        Err(err) => error_response(err, state.dev, wants_html),
+        Err(err) => error_response(err, state.dev, wants_html, state.config.lua.pretty_stack),
     }
 }
 
@@ -175,12 +409,14 @@ async fn dispatch_request(
 ) -> Result<axum::response::Response, DispatchError> {
     let path = original.path().to_string();
     let method_label = method.as_str().to_string();
-    let runtime = state.lua.next();
-
-    let Some((handler_idx, params)) = runtime.routes.match_route(rm, &path) else {
+    let router_started = Instant::now();
+    let matched = state.lua.routes.match_route(rm, &path);
+    state
+        .metrics
+        .add_router_ns(router_started.elapsed().as_nanos() as u64);
+    let Some((handler_idx, params)) = matched else {
         return handle_not_found(
             state,
-            runtime,
             &method_label,
             &path,
             original.query(),
@@ -190,58 +426,49 @@ async fn dispatch_request(
         .await;
     };
 
-    let route_ctx = route_context(&runtime, handler_idx, method_label.as_str(), &path);
-
-    let session_cfg = {
-        let lock = runtime.lua.lock().map_err(|e| {
-            DispatchError::new(
-                BoltError::lua(anyhow::anyhow!(e.to_string())).with_context(route_ctx.clone()),
-                method_label.clone(),
-                path.clone(),
-                Some(route_ctx.clone()),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            )
-        })?;
-        crate::session::read_session_config(&lock).map_err(|e| {
-            DispatchError::new(
-                BoltError::lua(anyhow::anyhow!(e.to_string())).with_context(route_ctx.clone()),
-                method_label.clone(),
-                path.clone(),
-                Some(route_ctx.clone()),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            )
-        })?
+    let route_ctx = state
+        .lua
+        .route_context(handler_idx, method_label.as_str(), &path);
+    let benchmark_mode = state.config.server.benchmark;
+    let route_started = Instant::now();
+    let metrics = state.metrics.clone();
+    let request_handle = tokio::runtime::Handle::current();
+    let middleware_before_started = Instant::now();
+    let session_cfg = state
+        .session
+        .as_ref()
+        .map(|session_runtime| session_runtime.config.clone());
+    let session_store = state
+        .session
+        .as_ref()
+        .map(|session_runtime| session_runtime.store.clone());
+    let session_loader = if benchmark_mode {
+        None
+    } else {
+        state
+            .session
+            .as_ref()
+            .map(|session_runtime| LazySessionLoader {
+                store: session_runtime.store.clone(),
+                cookie: request_cookie_value(&headers, &session_runtime.config.cookie_name),
+                handle: Some(request_handle.clone()),
+                metrics: metrics.clone(),
+            })
     };
-    let session_store = crate::session::SessionStore::new(state.root.join(&session_cfg.path));
-    let request_cookie = request_cookie_value(&headers, &session_cfg.cookie_name);
-    let mut session_ctx = session_store
-        .load_or_create(request_cookie.as_deref())
-        .map_err(|e| {
-            DispatchError::new(
-                BoltError::http(e).with_context(route_ctx.clone()),
-                method_label.clone(),
-                path.clone(),
-                Some(route_ctx.clone()),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            )
-        })?;
 
-    let body_bytes = match axum::body::to_bytes(body, 2 * 1024 * 1024).await {
-        Ok(b) => b,
-        Err(_) => {
-            return Err(DispatchError::new(
-                BoltError::http(anyhow::anyhow!("invalid request body"))
-                    .with_context(route_ctx.clone()),
-                method_label,
-                path,
-                Some(route_ctx),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            ));
-        }
-    };
-    let body_str = String::from_utf8_lossy(&body_bytes).to_string();
-
+    let request_parse_started = Instant::now();
     let query = parse_query(original.query().unwrap_or(""));
+    metrics.add_request_parse_ns(request_parse_started.elapsed().as_nanos() as u64);
+    if state.config.lua.request_dump {
+        tracing::debug!(
+            target = "bolt.http",
+            method = %method_label,
+            path = %path,
+            query = %original.query().unwrap_or(""),
+            body = "",
+            "request dump"
+        );
+    }
 
     let mut headers_map = serde_json::Map::new();
     for (k, v) in headers.iter() {
@@ -258,85 +485,84 @@ async fn dispatch_request(
         .map(|(k, v)| (k, serde_json::Value::String(v)))
         .collect();
 
-    let lock = runtime.lua.lock().map_err(|e| {
-        DispatchError::new(
-            BoltError::lua(anyhow::anyhow!(e.to_string())).with_context(route_ctx.clone()),
-            method_label.clone(),
-            path.clone(),
-            Some(route_ctx.clone()),
-            StatusCode::INTERNAL_SERVER_ERROR,
-        )
-    })?;
-    crate::session::install_session_state(&lock, &session_ctx).map_err(|e| {
-        DispatchError::new(
-            BoltError::lua(anyhow::anyhow!(e.to_string())).with_context(route_ctx.clone()),
-            method_label.clone(),
-            path.clone(),
-            Some(route_ctx.clone()),
-            StatusCode::INTERNAL_SERVER_ERROR,
-        )
-    })?;
-    let req = build_req_table(
-        &lock,
-        method_label.as_str(),
-        &path,
-        original.query().unwrap_or(""),
-        params_map,
-        query,
-        headers_map,
-        body_str,
-        &body_bytes,
-    )
-    .map_err(|e| {
-        DispatchError::new(
-            BoltError::lua(e).with_context(route_ctx.clone()),
-            method_label.clone(),
-            path.clone(),
-            Some(route_ctx.clone()),
-            StatusCode::INTERNAL_SERVER_ERROR,
-        )
-    })?;
-    let out = run_handler_chain(&lock, req, handler_idx).map_err(|e| {
-        DispatchError::new(
-            BoltError::lua(e).with_context(route_ctx.clone()),
-            method_label.clone(),
-            path.clone(),
-            Some(route_ctx.clone()),
-            StatusCode::INTERNAL_SERVER_ERROR,
-        )
-    })?;
-    let session_after = crate::session::read_session_state(&lock).map_err(|e| {
-        DispatchError::new(
-            BoltError::lua(anyhow::anyhow!(e.to_string())).with_context(route_ctx.clone()),
-            method_label.clone(),
-            path.clone(),
-            Some(route_ctx.clone()),
-            StatusCode::INTERNAL_SERVER_ERROR,
-        )
-    })?;
-    let mut response = response::lua_value_to_response(&lock, &state.view, out).map_err(|e| {
-        DispatchError::new(
-            e.with_context(route_ctx.clone()),
-            method_label.clone(),
-            path.clone(),
-            Some(route_ctx.clone()),
-            StatusCode::INTERNAL_SERVER_ERROR,
-        )
-    })?;
-    drop(lock);
-
-    if let Some(session) = session_after {
+    let query_raw = original.query().unwrap_or("").to_string();
+    let route_ctx_for_worker = route_ctx.clone();
+    let state_view = state.view.clone();
+    let method_for_worker = method_label.clone();
+    let path_for_worker = path.clone();
+    let metrics_for_worker = metrics.clone();
+    let metrics_for_worker_in_worker = metrics_for_worker.clone();
+    let middleware_before_ns = middleware_before_started.elapsed().as_nanos() as u64;
+    metrics.add_middleware_before_ns(middleware_before_ns);
+    let response_result = state
+        .lua
+        .run_on_next_worker(move |lua| {
+            let req = build_req_table(
+                lua,
+                method_for_worker.as_str(),
+                &path_for_worker,
+                &query_raw,
+                params_map,
+                query,
+                headers_map,
+                body,
+                Some(request_handle.clone()),
+                session_loader.clone(),
+                metrics_for_worker_in_worker.clone(),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            let lua_handler_started = Instant::now();
+            let out =
+                run_handler_chain(lua, req, handler_idx, metrics_for_worker_in_worker.clone())
+                    .map_err(|e| anyhow::anyhow!(e))?;
+            let lua_handler_ns = lua_handler_started.elapsed().as_nanos() as u64;
+            let response_build_started = Instant::now();
+            let session_after = if benchmark_mode {
+                None
+            } else {
+                crate::session::peek_session_state(lua)
+                    .map_err(|e| anyhow::anyhow!(e.to_string()))?
+            };
+            let _ = crate::session::clear_session_state(lua);
+            let _ = lua
+                .globals()
+                .set(crate::session::SESSION_LOADER_KEY, Value::Nil);
+            let response = response::lua_value_to_response(
+                lua,
+                &state_view,
+                Some(metrics_for_worker_in_worker.clone()),
+                out,
+            )
+            .map_err(|e| anyhow::Error::new(e).context(route_ctx_for_worker.clone()))?;
+            let response_build_ns = response_build_started.elapsed().as_nanos() as u64;
+            Ok((response, session_after, lua_handler_ns, response_build_ns))
+        })
+        .await
+        .map_err(|e| {
+            metrics_for_worker.record_route(
+                handler_idx,
+                route_started.elapsed().as_nanos() as u64,
+                true,
+            );
+            DispatchError::new(
+                BoltError::lua(e).with_context(route_ctx.clone()),
+                method_label.clone(),
+                path.clone(),
+                Some(route_ctx.clone()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            )
+        })?;
+    let (mut response, session_after, lua_handler_ns, response_build_ns) = response_result;
+    metrics.add_lua_ns(lua_handler_ns);
+    metrics.add_lua_handler_ns(lua_handler_ns);
+    metrics.add_response_build_ns(response_build_ns);
+    let middleware_after_started = Instant::now();
+    let session_cookie = if let (Some(session_store), Some(session)) =
+        (session_store.as_ref(), session_after.as_ref())
+    {
         if session.dirty {
-            session_store.persist(&session).map_err(|e| {
-                DispatchError::new(
-                    BoltError::http(e).with_context("persist session"),
-                    method_label.clone(),
-                    path.clone(),
-                    Some(route_ctx.clone()),
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )
-            })?;
-            let signed = session_store.sign_cookie(&session.id).map_err(|e| {
+            let cookie = session_store.sign_cookie(&session.id).map_err(|e| {
+                metrics.record_route(handler_idx, route_started.elapsed().as_nanos() as u64, true);
                 DispatchError::new(
                     BoltError::http(e).with_context("sign session cookie"),
                     method_label.clone(),
@@ -345,48 +571,51 @@ async fn dispatch_request(
                     StatusCode::INTERNAL_SERVER_ERROR,
                 )
             })?;
-            let cookie = response::session_cookie_header(
-                &session_cfg.cookie_name,
-                &signed,
-                session_cfg.ttl_days,
-            );
-            if let Ok(value) = HeaderValue::from_str(&cookie) {
-                response.headers_mut().append(header::SET_COOKIE, value);
-            }
-            session_ctx = SessionContext {
-                dirty: false,
-                ..session
-            };
+            Some((session.clone(), cookie))
         } else {
-            session_ctx = session;
+            None
+        }
+    } else {
+        None
+    };
+    if let Some((session, cookie)) = session_cookie {
+        if let Some(session_store) = session_store.as_ref() {
+            let session_save_started = Instant::now();
+            metrics.add_session_save_count();
+            session_store.persist(&session).await.map_err(|e| {
+                metrics.add_session_save_ns(session_save_started.elapsed().as_nanos() as u64);
+                metrics.record_route(handler_idx, route_started.elapsed().as_nanos() as u64, true);
+                DispatchError::new(
+                    BoltError::http(e).with_context("persist session"),
+                    method_label.clone(),
+                    path.clone(),
+                    Some(route_ctx.clone()),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                )
+            })?;
+            metrics.add_session_save_ns(session_save_started.elapsed().as_nanos() as u64);
+        }
+        let session_cfg = session_cfg
+            .as_ref()
+            .expect("session config available when session cookie is set");
+        let cookie =
+            response::session_cookie_header(&session_cfg.cookie_name, &cookie, session_cfg);
+        if let Ok(value) = HeaderValue::from_str(&cookie) {
+            response.headers_mut().append(header::SET_COOKIE, value);
         }
     }
-
-    if let Ok(lock) = runtime.lua.lock() {
-        let _ = crate::session::install_session_state(&lock, &session_ctx);
-    }
+    metrics.add_middleware_after_ns(middleware_after_started.elapsed().as_nanos() as u64);
+    metrics.record_route(
+        handler_idx,
+        route_started.elapsed().as_nanos() as u64,
+        false,
+    );
 
     Ok(response)
 }
 
-fn route_context(runtime: &LuaRuntime, handler_idx: usize, method: &str, path: &str) -> String {
-    let route = runtime
-        .routes
-        .list()
-        .into_iter()
-        .find(|route| route.handler_index == handler_idx);
-    match route {
-        Some(route) => format!(
-            "while executing route {method} {path} ({})",
-            route.name.as_deref().unwrap_or(route.source.as_str())
-        ),
-        None => format!("while executing route {method} {path}"),
-    }
-}
-
 async fn handle_not_found(
     state: &AppState,
-    runtime: Arc<LuaRuntime>,
     method: &str,
     path: &str,
     query: Option<&str>,
@@ -394,7 +623,11 @@ async fn handle_not_found(
     wants_html: bool,
 ) -> Result<axum::response::Response, DispatchError> {
     let query_raw = query.unwrap_or("");
+    let request_parse_started = Instant::now();
     let query_map = parse_query(query_raw);
+    state
+        .metrics
+        .add_request_parse_ns(request_parse_started.elapsed().as_nanos() as u64);
     let params_map = serde_json::Map::new();
 
     let mut headers_map = serde_json::Map::new();
@@ -408,93 +641,100 @@ async fn handle_not_found(
     }
 
     let route_ctx = format!("while resolving not found route {method} {path}");
-    let lock = runtime.lua.lock().map_err(|e| {
-        DispatchError::new(
-            BoltError::lua(anyhow::anyhow!(e.to_string())).with_context(route_ctx.clone()),
-            method.to_string(),
-            path.to_string(),
-            Some(route_ctx.clone()),
-            StatusCode::INTERNAL_SERVER_ERROR,
-        )
-    })?;
-
-    if let Ok(bolt) = lock.globals().get::<Table>("_bolt") {
-        if let Ok(handler) = bolt.get::<Function>("not_found") {
-            let req = build_req_table(
-                &lock,
-                method,
-                path,
-                query_raw,
-                params_map.clone(),
-                query_map.clone(),
-                headers_map.clone(),
-                String::new(),
-                &[],
-            )
-            .map_err(|e| {
-                DispatchError::new(
-                    BoltError::lua(e).with_context(route_ctx.clone()),
-                    method.to_string(),
-                    path.to_string(),
-                    Some(route_ctx.clone()),
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )
-            })?;
-            let out = handler.call::<Value>(req).map_err(|e| {
-                DispatchError::new(
-                    BoltError::lua(anyhow::Error::new(e)).with_context(route_ctx.clone()),
-                    method.to_string(),
-                    path.to_string(),
-                    Some(route_ctx.clone()),
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )
-            })?;
-            if !matches!(out, Value::Nil) {
-                return response::lua_value_to_response(&lock, &state.view, out).map_err(|e| {
-                    DispatchError::new(
-                        e.with_context(route_ctx.clone()),
-                        method.to_string(),
-                        path.to_string(),
-                        Some(route_ctx.clone()),
-                        StatusCode::INTERNAL_SERVER_ERROR,
+    let method = method.to_string();
+    let path = path.to_string();
+    let query_raw = query_raw.to_string();
+    let method_for_worker = method.clone();
+    let path_for_worker = path.clone();
+    let route_ctx_for_worker = route_ctx.clone();
+    let state_view = state.view.clone();
+    let state_owned = state.clone();
+    let metrics = state.metrics.clone();
+    let metrics_for_worker = metrics.clone();
+    let response = state
+        .lua
+        .run_on_next_worker(move |lua| {
+            let metrics = metrics_for_worker.clone();
+            let _state = state_owned.clone();
+            if let Ok(bolt) = lua.globals().get::<Table>("_bolt") {
+                if let Ok(handler) = bolt.get::<Function>("not_found") {
+                    let req = build_req_table(
+                        lua,
+                        &method_for_worker,
+                        &path_for_worker,
+                        &query_raw,
+                        params_map,
+                        query_map,
+                        headers_map,
+                        axum::body::Body::empty(),
+                        None,
+                        None,
+                        metrics.clone(),
                     )
-                });
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                    let out = handler.call::<Value>(req)?;
+                    if !matches!(out, Value::Nil) {
+                        let _ = crate::session::clear_session_state(lua);
+                        return response::lua_value_to_response(
+                            lua,
+                            &state_view,
+                            Some(metrics.clone()),
+                            out,
+                        )
+                        .map_err(|e| anyhow::Error::new(e).context(route_ctx_for_worker.clone()));
+                    }
+                }
             }
-        }
-    }
 
-    if wants_html {
-        let data = serde_json::json!({
-            "method": method,
-            "path": path,
-            "status": 404,
-            "title": "Not Found",
-            "message": "The requested route could not be found.",
-        });
+            if wants_html {
+                let data = serde_json::json!({
+                    "method": method_for_worker,
+                    "path": path_for_worker,
+                    "status": 404,
+                    "title": "Not Found",
+                    "message": "The requested route could not be found.",
+                });
+                let render_started = Instant::now();
+                if let Ok(html) = state_view.render_named("errors/404.html", data.clone()) {
+                    metrics.add_template_ns(render_started.elapsed().as_nanos() as u64);
+                    let _ = crate::session::clear_session_state(lua);
+                    return Ok((
+                        StatusCode::NOT_FOUND,
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        html,
+                    )
+                        .into_response());
+                }
 
-        if let Ok(html) = state.view.render_named("errors/404.html", data.clone()) {
-            return Ok((
+                let _ = crate::session::clear_session_state(lua);
+                return Ok((
+                    StatusCode::NOT_FOUND,
+                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    render_not_found_page(&method_for_worker, &path_for_worker),
+                )
+                    .into_response());
+            }
+
+            let _ = crate::session::clear_session_state(lua);
+            Ok((
                 StatusCode::NOT_FOUND,
-                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                html,
+                [(header::CONTENT_TYPE, "application/json")],
+                response::json_error(StatusCode::NOT_FOUND, "not found"),
             )
-                .into_response());
-        }
+                .into_response())
+        })
+        .await
+        .map_err(|e| {
+            DispatchError::new(
+                BoltError::lua(e).with_context(route_ctx.clone()),
+                method.clone(),
+                path.clone(),
+                Some(route_ctx.clone()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            )
+        })?;
 
-        return Ok((
-            StatusCode::NOT_FOUND,
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            render_not_found_page(method, path),
-        )
-            .into_response());
-    }
-
-    Ok((
-        StatusCode::NOT_FOUND,
-        [(header::CONTENT_TYPE, "application/json")],
-        response::json_error(StatusCode::NOT_FOUND, "not found"),
-    )
-        .into_response())
+    Ok(response)
 }
 
 #[derive(Debug)]
@@ -504,6 +744,7 @@ struct DispatchError {
     path: String,
     route: Option<String>,
     status: StatusCode,
+    session_cookie: Option<String>,
 }
 
 impl DispatchError {
@@ -520,15 +761,21 @@ impl DispatchError {
             path,
             route,
             status,
+            session_cookie: None,
         }
     }
 }
 
-fn error_response(err: DispatchError, dev: bool, wants_html: bool) -> axum::response::Response {
+fn error_response(
+    err: DispatchError,
+    dev: bool,
+    wants_html: bool,
+    pretty_stack: bool,
+) -> axum::response::Response {
     let report = err.error.report();
     tracing::error!(target = "bolt.http", error = %report, "request failed");
-    if dev {
-        if wants_html {
+    let mut response = if dev {
+        if wants_html && pretty_stack {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -538,6 +785,16 @@ fn error_response(err: DispatchError, dev: bool, wants_html: bool) -> axum::resp
                     &err.path,
                     err.route.as_deref(),
                     err.status,
+                ),
+            )
+                .into_response()
+        } else if wants_html {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                format!(
+                    "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Bolt Error</title></head><body><pre>{}</pre></body></html>",
+                    html_escape(&report)
                 ),
             )
                 .into_response()
@@ -556,7 +813,15 @@ fn error_response(err: DispatchError, dev: bool, wants_html: bool) -> axum::resp
             response::json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error"),
         )
             .into_response()
+    };
+
+    if let Some(cookie) = err.session_cookie {
+        if let Ok(value) = HeaderValue::from_str(&cookie) {
+            response.headers_mut().append(header::SET_COOKIE, value);
+        }
     }
+
+    response
 }
 
 fn accepts_html(headers: &HeaderMap) -> bool {
@@ -883,6 +1148,191 @@ struct MultipartFile {
     body: Vec<u8>,
 }
 
+#[derive(Clone)]
+struct LazyBody {
+    body: Arc<Mutex<Option<axum::body::Body>>>,
+    cache: Arc<Mutex<Option<Result<Vec<u8>, String>>>>,
+    json_cache: Arc<Mutex<Option<Result<serde_json::Value, String>>>>,
+    form_cache: Arc<Mutex<Option<Result<serde_json::Map<String, serde_json::Value>, String>>>>,
+    multipart_cache: Arc<
+        Mutex<
+            Option<
+                Result<
+                    (
+                        serde_json::Map<String, serde_json::Value>,
+                        HashMap<String, MultipartFile>,
+                    ),
+                    String,
+                >,
+            >,
+        >,
+    >,
+    handle: Option<tokio::runtime::Handle>,
+    limit: usize,
+    metrics: Arc<BoltMetrics>,
+}
+
+impl LazyBody {
+    fn new(
+        body: axum::body::Body,
+        handle: Option<tokio::runtime::Handle>,
+        limit: usize,
+        metrics: Arc<BoltMetrics>,
+    ) -> Self {
+        Self {
+            body: Arc::new(Mutex::new(Some(body))),
+            cache: Arc::new(Mutex::new(None)),
+            json_cache: Arc::new(Mutex::new(None)),
+            form_cache: Arc::new(Mutex::new(None)),
+            multipart_cache: Arc::new(Mutex::new(None)),
+            handle,
+            limit,
+            metrics,
+        }
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        if let Some(cached) = self.cache.lock().ok().and_then(|cache| cache.clone()) {
+            return cached;
+        }
+        let started = Instant::now();
+
+        let body = self
+            .body
+            .lock()
+            .map_err(|e| format!("request body lock poisoned: {e}"))?
+            .take()
+            .ok_or_else(|| "request body already consumed".to_string())?;
+
+        let result: Result<Vec<u8>, String> = if let Some(handle) = &self.handle {
+            handle.block_on(async move {
+                axum::body::to_bytes(body, self.limit)
+                    .await
+                    .map(|bytes| bytes.to_vec())
+                    .map_err(|e| e.to_string())
+            })
+        } else {
+            tokio::runtime::Runtime::new()
+                .map_err(|e| e.to_string())?
+                .block_on(async move {
+                    axum::body::to_bytes(body, self.limit)
+                        .await
+                        .map(|bytes| bytes.to_vec())
+                        .map_err(|e| e.to_string())
+                })
+        };
+
+        let result = result;
+        if let Ok(mut cache) = self.cache.lock() {
+            *cache = Some(result.clone());
+        }
+        self.metrics
+            .add_request_parse_ns(started.elapsed().as_nanos() as u64);
+        result
+    }
+
+    fn json(&self) -> Result<serde_json::Value, String> {
+        if let Some(cached) = self.json_cache.lock().ok().and_then(|cache| cache.clone()) {
+            return cached;
+        }
+        let started = Instant::now();
+        let bytes = self.bytes()?;
+        let parsed = serde_json::from_slice(&bytes).map_err(|e| e.to_string());
+        if let Ok(mut cache) = self.json_cache.lock() {
+            *cache = Some(parsed.clone());
+        }
+        self.metrics
+            .add_json_decode_ns(started.elapsed().as_nanos() as u64);
+        parsed
+    }
+
+    fn form_fields(
+        &self,
+        content_type: Option<&str>,
+    ) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+        if let Some(cached) = self.form_cache.lock().ok().and_then(|cache| cache.clone()) {
+            return cached;
+        }
+        let started = Instant::now();
+        let bytes = self.bytes()?;
+        let parsed = if matches!(
+            content_type,
+            Some(ct) if ct.contains("application/x-www-form-urlencoded")
+        ) {
+            parse_query(&String::from_utf8_lossy(&bytes))
+        } else {
+            serde_json::Map::new()
+        };
+        if let Ok(mut cache) = self.form_cache.lock() {
+            *cache = Some(Ok(parsed.clone()));
+        }
+        self.metrics
+            .add_request_parse_ns(started.elapsed().as_nanos() as u64);
+        Ok(parsed)
+    }
+
+    fn multipart(
+        &self,
+        content_type: Option<&str>,
+    ) -> Result<
+        (
+            serde_json::Map<String, serde_json::Value>,
+            HashMap<String, MultipartFile>,
+        ),
+        String,
+    > {
+        if let Some(cached) = self
+            .multipart_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.clone())
+        {
+            return cached;
+        }
+        let started = Instant::now();
+        let bytes = self.bytes()?;
+        let parsed = parse_multipart_form(&bytes, content_type);
+        if let Ok(mut cache) = self.multipart_cache.lock() {
+            *cache = Some(Ok(parsed.clone()));
+        }
+        self.metrics
+            .add_request_parse_ns(started.elapsed().as_nanos() as u64);
+        Ok(parsed)
+    }
+}
+
+#[derive(Clone)]
+struct LazySessionLoader {
+    store: crate::session::SessionStore,
+    cookie: Option<String>,
+    handle: Option<tokio::runtime::Handle>,
+    metrics: Arc<BoltMetrics>,
+}
+
+impl LazySessionLoader {
+    fn load(&self, lua: &Lua) -> mlua::Result<()> {
+        if crate::session::peek_session_state(lua)?.is_some() {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let session = if let Some(handle) = &self.handle {
+            handle
+                .block_on(self.store.load_or_create(self.cookie.as_deref()))
+                .map_err(mlua::Error::external)?
+        } else {
+            tokio::runtime::Runtime::new()
+                .map_err(mlua::Error::external)?
+                .block_on(self.store.load_or_create(self.cookie.as_deref()))
+                .map_err(mlua::Error::external)?
+        };
+        self.metrics.add_session_load_count();
+        self.metrics
+            .add_session_load_ns(started.elapsed().as_nanos() as u64);
+        crate::session::install_session_state(lua, &session)?;
+        Ok(())
+    }
+}
+
 fn parse_content_disposition(value: &str) -> (Option<String>, Option<String>) {
     let mut name = None;
     let mut filename = None;
@@ -1087,8 +1537,10 @@ fn build_req_table(
     params: serde_json::Map<String, serde_json::Value>,
     query: serde_json::Map<String, serde_json::Value>,
     headers: serde_json::Map<String, serde_json::Value>,
-    body: String,
-    raw_body: &[u8],
+    body: axum::body::Body,
+    request_handle: Option<tokio::runtime::Handle>,
+    session_loader: Option<LazySessionLoader>,
+    metrics: Arc<BoltMetrics>,
 ) -> mlua::Result<Value> {
     ensure_string_callable(lua)?;
 
@@ -1097,8 +1549,16 @@ fn build_req_table(
     let query_raw = query_raw.to_string();
     let path_for_url = path.clone();
     let content_type = header_value_case_insensitive(&headers, "content-type");
-    let (multipart_fields, multipart_files) =
-        parse_multipart_form(raw_body, content_type.as_deref());
+    let body_loader = LazyBody::new(body, request_handle, 2 * 1024 * 1024, metrics);
+    if let Some(loader) = session_loader {
+        let session_loader_fn = lua
+            .create_function(move |lua, (): ()| loader.load(lua).map_err(mlua::Error::external))?;
+        lua.globals()
+            .set(crate::session::SESSION_LOADER_KEY, session_loader_fn)?;
+    } else {
+        lua.globals()
+            .set(crate::session::SESSION_LOADER_KEY, Value::Nil)?;
+    }
     let t = lua.create_table()?;
     t.set("method", method.clone())?;
     t.set("path", path.clone())?;
@@ -1124,11 +1584,10 @@ fn build_req_table(
         })?;
         let mt = lua.create_table()?;
         mt.set("__call", query_call)?;
-        query_tbl.set_metatable(Some(mt));
+        let _ = query_tbl.set_metatable(Some(mt));
     }
     t.set("query", query_value)?;
     t.set("headers", lua.to_value(&headers)?)?;
-    t.set("body", body.clone())?;
     let params_for_param = params.clone();
     t.set(
         "param",
@@ -1143,8 +1602,8 @@ fn build_req_table(
 
     let params_for_input = params.clone();
     let query_for_input = query.clone();
-    let multipart_fields_for_input = multipart_fields.clone();
-    let body_for_input = body.clone();
+    let body_for_input = body_loader.clone();
+    let input_content_type = content_type.clone();
     t.set(
         "input",
         lua.create_function(move |lua, (_req, name): (Table, String)| {
@@ -1162,16 +1621,37 @@ fn build_req_table(
                 };
             }
 
-            if let Some(value) = multipart_fields_for_input.get(&name).cloned() {
-                return match value {
-                    serde_json::Value::String(s) => Ok(Value::String(lua.create_string(&s)?)),
-                    other => lua.to_value(&other),
-                };
+            if matches!(
+                input_content_type.as_deref(),
+                Some(ct) if ct.contains("multipart/form-data")
+            ) {
+                let (multipart_fields, _) = body_for_input
+                    .multipart(input_content_type.as_deref())
+                    .map_err(mlua::Error::external)?;
+                if let Some(value) = multipart_fields.get(&name).cloned() {
+                    return match value {
+                        serde_json::Value::String(s) => Ok(Value::String(lua.create_string(&s)?)),
+                        other => lua.to_value(&other),
+                    };
+                }
             }
 
-            if let Ok(serde_json::Value::Object(obj)) =
-                serde_json::from_str::<serde_json::Value>(&body_for_input)
-            {
+            if matches!(
+                input_content_type.as_deref(),
+                Some(ct) if ct.contains("application/x-www-form-urlencoded")
+            ) {
+                let fields = body_for_input
+                    .form_fields(input_content_type.as_deref())
+                    .map_err(mlua::Error::external)?;
+                if let Some(value) = fields.get(&name).cloned() {
+                    return match value {
+                        serde_json::Value::String(s) => Ok(Value::String(lua.create_string(&s)?)),
+                        other => lua.to_value(&other),
+                    };
+                }
+            }
+
+            if let Ok(serde_json::Value::Object(obj)) = body_for_input.json() {
                 if let Some(value) = obj.get(&name).cloned() {
                     return lua.to_value(&value);
                 }
@@ -1181,7 +1661,8 @@ fn build_req_table(
         })?,
     )?;
 
-    let multipart_files_for_file = multipart_files.clone();
+    let body_for_file = body_loader.clone();
+    let file_content_type = content_type.clone();
     t.set(
         "file",
         lua.create_function(move |lua, args: mlua::MultiValue| {
@@ -1191,7 +1672,10 @@ fn build_req_table(
                 .cloned()
                 .ok_or_else(|| mlua::Error::RuntimeError("file requires name".into()))?;
             let name: String = lua.from_value(name_v)?;
-            match multipart_files_for_file.get(&name) {
+            let (_, multipart_files) = body_for_file
+                .multipart(file_content_type.as_deref())
+                .map_err(mlua::Error::external)?;
+            match multipart_files.get(&name) {
                 Some(file) => Ok(Value::Table(multipart_file_to_lua(lua, file)?)),
                 None => Ok(Value::Nil),
             }
@@ -1223,25 +1707,35 @@ fn build_req_table(
         })?,
     )?;
 
-    let body_clone = body.clone();
+    let body_for_json = body_loader.clone();
     t.set(
         "json",
         lua.create_function(move |lua, (_req,): (Table,)| {
-            let v: serde_json::Value =
-                serde_json::from_str(&body_clone).map_err(mlua::Error::external)?;
+            let v = body_for_json.json().map_err(mlua::Error::external)?;
             lua.to_value(&v)
         })?,
     )?;
-    let body_clone = body.clone();
+    let body_for_text = body_loader.clone();
     t.set(
         "text",
-        lua.create_function(move |_, (_req,): (Table,)| Ok(body_clone.clone()))?,
+        lua.create_function(move |lua, (_req,): (Table,)| {
+            let body = body_for_text.bytes().map_err(mlua::Error::external)?;
+            Ok(Value::String(lua.create_string(&body)?))
+        })?,
+    )?;
+    let body_for_body = body_loader.clone();
+    t.set(
+        "body",
+        lua.create_function(move |lua, (_req,): (Table,)| {
+            let body = body_for_body.bytes().map_err(mlua::Error::external)?;
+            Ok(Value::String(lua.create_string(&body)?))
+        })?,
     )?;
 
     let params_clone = params.clone();
     let query_clone = query.clone();
     let headers_clone = headers.clone();
-    let body_clone = body.clone();
+    let body_clone = body_loader.clone();
     let method_for_all = method.clone();
     let path_for_all = path.clone();
     t.set(
@@ -1253,7 +1747,8 @@ fn build_req_table(
             out.set("params", lua.to_value(&params_clone)?)?;
             out.set("query", lua.to_value(&query_clone)?)?;
             out.set("headers", lua.to_value(&headers_clone)?)?;
-            out.set("body", body_clone.clone())?;
+            let body = body_clone.bytes().map_err(mlua::Error::external)?;
+            out.set("body", lua.create_string(&body)?)?;
             Ok(out)
         })?,
     )?;
@@ -1302,11 +1797,12 @@ fn build_req_table(
         })?,
     )?;
 
-    let body_for_validate = body.clone();
+    let body_for_validate = body_loader.clone();
     t.set(
         "validate",
         lua.create_function(move |lua, (_req, rules): (Table, Value)| {
-            let input_j: serde_json::Value = serde_json::from_str(&body_for_validate)
+            let input_j: serde_json::Value = body_for_validate
+                .json()
                 .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
             let rules_j: serde_json::Value = lua.from_value(rules)?;
             let res = bolt_lua::validate_object(&input_j, &rules_j);
@@ -1336,8 +1832,8 @@ fn ensure_string_callable(lua: &Lua) -> mlua::Result<()> {
 mod tests {
     use super::*;
     use crate::response::lua_value_to_response;
-    use crate::session::SessionStore;
-    use bolt_core::{AppConfig, BoltError};
+    use crate::session::{SessionConfig, SessionRuntime, SessionStore};
+    use bolt_core::{AppConfig, BoltError, BoltMetrics};
     use bolt_lua::LuaRuntimePool;
     use bolt_view::ViewEngine;
     use http_body_util::BodyExt;
@@ -1376,16 +1872,41 @@ env = "dev"
         .expect("write template");
 
         let view = Arc::new(ViewEngine::new(&views, "/assets/").expect("create view engine"));
-        let config = AppConfig::load_from_path(&root.join("bolt.toml")).expect("load config");
-        let lua = LuaRuntimePool::new(1, PathBuf::from(&root), view.clone(), None)
-            .expect("create runtime pool");
+        let config = AppConfig::load_from_root(&root, None).expect("load config");
+        let metrics = BoltMetrics::new();
+        let cache = Arc::new(
+            CacheStore::from_section(&config.cache, config.server.workers.resolve())
+                .expect("create cache store"),
+        );
+        let lua = LuaRuntimePool::new_with_metrics(
+            1,
+            PathBuf::from(&root),
+            view.clone(),
+            None,
+            metrics.clone(),
+            cache,
+        )
+        .expect("create runtime pool");
+        let session_cfg = SessionConfig {
+            cookie_name: "bolt_session".to_string(),
+            lifetime_minutes: 120,
+            secure: false,
+            http_only: true,
+            same_site: "Lax".to_string(),
+        };
+        let session_store = SessionStore::new_memory(root.clone(), 120);
 
         AppState {
             config: Arc::new(config),
             root,
             lua: Arc::new(lua),
+            metrics,
             view,
             db: None,
+            session: Some(SessionRuntime {
+                config: session_cfg,
+                store: session_store,
+            }),
             dev: true,
         }
     }
@@ -1405,6 +1926,7 @@ env = "dev"
     #[test]
     fn request_table_exposes_helpers() {
         let lua = Lua::new();
+        let metrics = BoltMetrics::new();
         let request = build_req_table(
             &lua,
             "POST",
@@ -1428,8 +1950,10 @@ env = "dev"
                     serde_json::Value::String("session=abc123".into()),
                 ),
             ]),
-            r#"{"name":"Bolt"}"#.to_string(),
-            r#"{"name":"Bolt"}"#.as_bytes(),
+            axum::body::Body::from(r#"{"name":"Bolt"}"#.to_string()),
+            None,
+            None,
+            metrics.clone(),
         )
         .expect("build request");
 
@@ -1457,7 +1981,7 @@ env = "dev"
             "3"
         );
         assert_eq!(
-            table.get::<String>("body").expect("body"),
+            table.call_method::<String>("body", ()).expect("body()"),
             r#"{"name":"Bolt"}"#
         );
         assert_eq!(
@@ -1529,6 +2053,7 @@ env = "dev"
     #[test]
     fn request_table_supports_method_and_path_calls() {
         let lua = Lua::new();
+        let metrics = BoltMetrics::new();
         let request = build_req_table(
             &lua,
             "GET",
@@ -1543,8 +2068,10 @@ env = "dev"
                 serde_json::Value::String("3".into()),
             )]),
             serde_json::Map::new(),
-            r#"{"name":"Bolt"}"#.to_string(),
-            r#"{"name":"Bolt"}"#.as_bytes(),
+            axum::body::Body::from(r#"{"name":"Bolt"}"#.to_string()),
+            None,
+            None,
+            metrics.clone(),
         )
         .expect("build request");
 
@@ -1576,6 +2103,7 @@ env = "dev"
     #[test]
     fn request_table_exposes_uploaded_file() {
         let lua = Lua::new();
+        let metrics = BoltMetrics::new();
         let body = concat!(
             "--boundary123\r\n",
             "Content-Disposition: form-data; name=\"avatar\"; filename=\"hello.txt\"\r\n",
@@ -1597,8 +2125,10 @@ env = "dev"
                 "Content-Type".to_string(),
                 serde_json::Value::String("multipart/form-data; boundary=boundary123".into()),
             )]),
-            body.clone(),
-            body.as_bytes(),
+            axum::body::Body::from(body.clone()),
+            None,
+            None,
+            metrics.clone(),
         )
         .expect("build request");
 
@@ -1626,6 +2156,7 @@ env = "dev"
     #[test]
     fn request_table_parses_binary_uploaded_file() {
         let lua = Lua::new();
+        let metrics = BoltMetrics::new();
         let mut body = Vec::new();
         body.extend_from_slice(b"--boundary123\r\n");
         body.extend_from_slice(
@@ -1647,8 +2178,10 @@ env = "dev"
                 "Content-Type".to_string(),
                 serde_json::Value::String("multipart/form-data; boundary=boundary123".into()),
             )]),
-            String::from_utf8_lossy(&body).to_string(),
-            &body,
+            axum::body::Body::from(body.clone()),
+            None,
+            None,
+            metrics.clone(),
         )
         .expect("build request");
 
@@ -1678,12 +2211,18 @@ env = "dev"
     fn response_conversion_handles_status_and_redirect() {
         let lua = Lua::new();
         let view = test_view_engine();
+        let metrics = BoltMetrics::new();
         let status_response = lua.create_table().expect("status table");
         status_response.set("bolt_kind", "text").expect("kind");
         status_response.set("bolt_status", 404).expect("status");
         status_response.set("body", "missing").expect("body");
-        let http_response = lua_value_to_response(&lua, &view, Value::Table(status_response))
-            .expect("convert status response");
+        let http_response = lua_value_to_response(
+            &lua,
+            &view,
+            Some(metrics.clone()),
+            Value::Table(status_response),
+        )
+        .expect("convert status response");
         assert_eq!(http_response.status(), StatusCode::NOT_FOUND);
 
         let redirect_response = lua.create_table().expect("redirect table");
@@ -1693,8 +2232,13 @@ env = "dev"
         redirect_response
             .set("location", "/login")
             .expect("location");
-        let http_response = lua_value_to_response(&lua, &view, Value::Table(redirect_response))
-            .expect("convert redirect response");
+        let http_response = lua_value_to_response(
+            &lua,
+            &view,
+            Some(metrics.clone()),
+            Value::Table(redirect_response),
+        )
+        .expect("convert redirect response");
         assert_eq!(http_response.status(), StatusCode::FOUND);
         assert_eq!(
             http_response
@@ -1735,6 +2279,7 @@ env = "dev"
             ),
             true,
             false,
+            true,
         );
         assert_eq!(dev_response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let dev_body = rt.block_on(async {
@@ -1757,6 +2302,7 @@ env = "dev"
                 Some("while executing route GET /boom (sample)".to_string()),
                 StatusCode::INTERNAL_SERVER_ERROR,
             ),
+            false,
             false,
             false,
         );
@@ -1804,6 +2350,7 @@ env = "dev"
             ),
             true,
             true,
+            true,
         );
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(
@@ -1828,51 +2375,57 @@ env = "dev"
     }
 
     #[test]
-    fn session_store_round_trips_payload() {
-        let root = unique_temp_root("bolt-http-session-store");
-        let store = SessionStore::new(root.join("storage/sessions"));
-        let id = store.create().expect("create session");
-        store
-            .set(&id, json!({ "user_id": 42 }))
-            .expect("save session");
-        let loaded = store
-            .get(&id)
-            .expect("load session")
-            .expect("session exists");
-        assert_eq!(loaded["user_id"], 42);
-    }
-
-    #[test]
     fn dispatch_request_loads_and_persists_hidden_session_state() {
         let rt = tokio::runtime::Runtime::new().expect("create runtime");
         let state = test_app_state();
-        let runtime = state.lua.first();
-        let store = SessionStore::new(state.root.join("storage/sessions"));
+        let store = state
+            .session
+            .as_ref()
+            .expect("session runtime")
+            .store
+            .clone();
         let id = store.create().expect("create session");
-        store
-            .set(&id, json!({ "user_id": 42 }))
-            .expect("save session");
+        rt.block_on(async {
+            store
+                .set(&id, json!({ "user_id": 42 }))
+                .await
+                .expect("save session");
+        });
         let signed_cookie = store.sign_cookie(&id).expect("sign cookie");
 
-        {
-            let lua = runtime.lua.lock().expect("lua lock");
-            let handler = lua
-                .create_function(|lua, ()| -> mlua::Result<Value> {
-                    let session: Table = lua.globals().get("_bolt_session")?;
-                    let data: Table = session.get("data")?;
-                    let user_id: i64 = data.get("user_id")?;
-                    data.set("user_id", user_id + 1)?;
-                    session.set("dirty", true)?;
-                    let text: Function = lua.globals().get("text")?;
-                    text.call::<Value>("ok")
+        rt.block_on(async {
+            state
+                .lua
+                .with_first_lua(|lua| {
+                    let handler = lua
+                        .create_function(|lua, ()| -> mlua::Result<Value> {
+                            let session: Table = lua.globals().get("Session")?;
+                            let user_id: Option<i64> = session.call_method("get", "user_id")?;
+                            session
+                                .call_method::<()>("set", ("user_id", user_id.unwrap_or(42) + 1))?;
+                            let text: Function = lua.globals().get("text")?;
+                            text.call::<Value>("ok")
+                        })
+                        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                    let bolt: Table = lua
+                        .globals()
+                        .get("_bolt")
+                        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                    let handlers: Table = bolt
+                        .get("handlers")
+                        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                    handlers
+                        .set(1, handler)
+                        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                    bolt.set("handler_seq", 1)
+                        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                    Ok(())
                 })
-                .expect("create handler");
-            let bolt: Table = lua.globals().get("_bolt").expect("bolt table");
-            let handlers: Table = bolt.get("handlers").expect("handlers table");
-            handlers.set(1, handler).expect("install handler");
-            bolt.set("handler_seq", 1).expect("handler seq");
-        }
-        runtime
+                .await
+                .expect("install handler");
+        });
+        state
+            .lua
             .routes
             .register(
                 RouteMethod::Get,
@@ -1908,35 +2461,48 @@ env = "dev"
             .expect("set-cookie header");
         assert!(set_cookie.contains("bolt_session="));
 
-        let loaded = store
-            .get(&id)
-            .expect("reload session")
+        let loaded = rt
+            .block_on(async { store.get(&id).await.expect("reload session") })
             .expect("session exists");
         assert_eq!(loaded["user_id"], 43);
 
-        let lua = runtime.lua.lock().expect("lua lock");
-        let session: Table = lua.globals().get("_bolt_session").expect("hidden session");
-        let data: Table = session.get("data").expect("session data");
-        assert_eq!(data.get::<i64>("user_id").expect("user id"), 43);
-        assert!(!session.get::<bool>("dirty").expect("dirty flag"));
+        rt.block_on(async {
+            state
+                .lua
+                .with_first_lua(|lua| {
+                    let hidden: Value = lua
+                        .globals()
+                        .get("_bolt_session")
+                        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                    assert!(matches!(hidden, Value::Nil));
+                    Ok(())
+                })
+                .await
+                .expect("hidden session cleared");
+        });
     }
 
     #[test]
     fn missing_route_uses_custom_not_found_hook_when_registered() {
         let rt = tokio::runtime::Runtime::new().expect("create runtime");
         let state = test_app_state();
-        let runtime = state.lua.first();
-        let lua = runtime.lua.lock().expect("lua lock");
-        lua.load(
-            r#"
-            not_found(function(req)
-                return status(404).text("custom 404: " .. req.method .. " " .. req.path)
-            end)
-        "#,
-        )
-        .exec()
-        .expect("register not found hook");
-        drop(lua);
+        rt.block_on(async {
+            state
+                .lua
+                .with_first_lua(|lua| {
+                    lua.load(
+                        r#"
+                        not_found(function(req)
+                            return status(404).text("custom 404: " .. req.method .. " " .. req.path)
+                        end)
+                    "#,
+                    )
+                    .exec()
+                    .map_err(|e| anyhow::anyhow!(e.to_string()))
+                })
+                .await
+                .expect("register not found hook");
+        });
 
         let response = rt.block_on(async {
             dispatch_request(

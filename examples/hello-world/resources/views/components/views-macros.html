@@ -1,0 +1,15 @@
+{% macro stat(label, value) %}
+<div class="rounded-2xl border border-slate-200 bg-white p-4 dark:border-white/10 dark:bg-white/5">
+  <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">{{ label }}</p>
+  <p class="mt-2 text-sm leading-6 text-slate-700 dark:text-slate-200 break-words">{{ value }}</p>
+</div>
+{% endmacro %}
+
+{% macro pill(label, tone="slate") %}
+<span class="inline-flex items-center rounded-full px-3 py-1 text-xs font-medium
+  {% if tone == "bolt" %} bg-bolt-500/10 text-bolt-700 ring-1 ring-bolt-500/20 dark:text-bolt-200 dark:ring-bolt-300/20
+  {% else %} bg-slate-500/10 text-slate-700 ring-1 ring-slate-500/20 dark:text-slate-200 dark:ring-white/10
+  {% endif %}">
+  {{ label }}
+</span>
+{% endmacro %}

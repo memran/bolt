@@ -1,0 +1,58 @@
+{% extends "layouts/base.html" %}
+{% block content %}
+<main class="min-h-screen bg-slate-50 px-4 py-10 text-slate-900 dark:bg-slate-950 dark:text-slate-100 sm:px-6 lg:px-8">
+  <div class="mx-auto flex min-h-[calc(100vh-5rem)] max-w-4xl items-center justify-center">
+    <section class="w-full rounded-[2rem] border border-slate-200 bg-white p-6 shadow-[0_24px_80px_rgba(15,23,42,0.10)] dark:border-white/10 dark:bg-slate-900 sm:p-8">
+      <div class="flex flex-col gap-8">
+        <div class="space-y-3">
+          <p class="text-sm font-semibold uppercase tracking-[0.25em] text-bolt-700 dark:text-bolt-200">{{ data.title }}</p>
+          <h1 class="text-3xl font-semibold tracking-tight">Your file is live.</h1>
+          <p class="max-w-2xl text-sm leading-6 text-slate-600 dark:text-slate-300">
+            <span class="font-medium text-slate-900 dark:text-slate-100">{{ data.filename }}</span> was uploaded successfully.
+            You can preview it, copy the link, or remove it with one click.
+          </p>
+        </div>
+
+        <div class="grid gap-6 lg:grid-cols-[1.1fr_0.9fr] lg:items-start">
+          <div class="rounded-3xl border border-slate-200 bg-slate-50 p-5 dark:border-white/10 dark:bg-white/5">
+            <h2 class="text-sm font-semibold uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Uploaded file</h2>
+            {% if data.is_image %}
+              <img src="{{ data.file_url }}" alt="{{ data.filename }}" class="upload-preview mt-4 w-full">
+            {% else %}
+              <p class="mt-4 text-sm text-slate-600 dark:text-slate-300">The file is not an image. Download it from the link above.</p>
+            {% endif %}
+          </div>
+
+          <div class="space-y-4 rounded-3xl border border-slate-200 bg-slate-50 p-5 dark:border-white/10 dark:bg-white/5">
+            <div class="space-y-2 text-sm text-slate-600 dark:text-slate-300">
+              <p><strong class="text-slate-900 dark:text-slate-100">Greeting:</strong> {{ data.greeting }}</p>
+              <p><strong class="text-slate-900 dark:text-slate-100">Type:</strong> {{ data.content_type }}</p>
+              <p><strong class="text-slate-900 dark:text-slate-100">Size:</strong> {{ data.size }} bytes</p>
+              <p><strong class="text-slate-900 dark:text-slate-100">Path:</strong> <code class="rounded bg-white px-1.5 py-0.5 text-slate-800 dark:bg-slate-950 dark:text-slate-100">{{ data.file_path }}</code></p>
+              <p><strong class="text-slate-900 dark:text-slate-100">URL:</strong> <a href="{{ data.file_url }}" class="text-bolt-700 underline decoration-bolt-500/30 underline-offset-4 dark:text-bolt-200">{{ data.file_url }}</a></p>
+            </div>
+
+            <form action="/upload/delete" method="post" enctype="multipart/form-data" class="pt-2">
+              <input type="hidden" name="file_path" value="{{ data.file_path }}">
+              <button
+                type="submit"
+                class="inline-flex w-full items-center justify-center rounded-full border border-rose-500/20 bg-rose-500/10 px-5 py-3 text-sm font-semibold text-rose-700 transition hover:bg-rose-500/15 dark:text-rose-200"
+                onclick="return confirm('Delete this uploaded file?');"
+              >
+                Delete photo
+              </button>
+            </form>
+
+            <a
+              href="/"
+              class="inline-flex w-full items-center justify-center rounded-full bg-bolt-600 px-5 py-3 text-sm font-semibold text-white transition hover:bg-bolt-500"
+            >
+              Upload another file
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+</main>
+{% endblock %}

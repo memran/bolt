@@ -1,19 +1,34 @@
 //! Convert Lua response tables into Axum responses.
 
+use crate::session::SessionConfig;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::Response;
-use bolt_core::BoltError;
+use bolt_core::{BoltError, BoltMetrics};
 use bolt_view::ViewEngine;
 use mlua::{Lua, LuaSerdeExt, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
 
 pub fn json_error(_status: StatusCode, msg: &str) -> String {
     serde_json::json!({ "error": msg }).to_string()
 }
 
-pub fn session_cookie_header(name: &str, signed_value: &str, ttl_days: u64) -> String {
-    let max_age = ttl_days.saturating_mul(24 * 60 * 60);
-    format!("{name}={signed_value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax")
+pub fn session_cookie_header(name: &str, signed_value: &str, config: &SessionConfig) -> String {
+    let max_age = config.lifetime_minutes.saturating_mul(60);
+    let mut parts = vec![
+        format!("{name}={signed_value}"),
+        "Path=/".to_string(),
+        format!("Max-Age={max_age}"),
+        format!("SameSite={}", config.same_site),
+    ];
+    if config.http_only {
+        parts.push("HttpOnly".to_string());
+    }
+    if config.secure {
+        parts.push("Secure".to_string());
+    }
+    parts.join("; ")
 }
 
 fn http_error(err: impl Into<anyhow::Error>) -> BoltError {
@@ -41,8 +56,10 @@ fn resolve_download_path(path: &str) -> Option<PathBuf> {
 pub fn lua_value_to_response(
     lua: &Lua,
     view: &ViewEngine,
+    metrics: Option<Arc<BoltMetrics>>,
     v: Value,
 ) -> Result<Response, BoltError> {
+    let metrics = metrics.as_deref();
     let (status, body, ctype) = match v {
         Value::Table(ref t) => {
             let kind: Option<String> = t.get("bolt_kind").map_err(http_error)?;
@@ -65,14 +82,31 @@ pub fn lua_value_to_response(
                 }
                 Some("json") => {
                     let body_val: Value = t.get("body").map_err(http_error)?;
+                    let decode_started = Instant::now();
                     let j: serde_json::Value = lua.from_value(body_val).map_err(http_error)?;
-                    (st, j.to_string(), "application/json")
+                    if let Some(metrics) = metrics {
+                        metrics.add_json_decode_ns(decode_started.elapsed().as_nanos() as u64);
+                    }
+                    let encode_started = Instant::now();
+                    let body = serde_json::to_string(&j).map_err(http_error)?;
+                    if let Some(metrics) = metrics {
+                        metrics.add_json_encode_ns(encode_started.elapsed().as_nanos() as u64);
+                    }
+                    (st, body, "application/json")
                 }
                 Some("view") => {
                     let name: String = t.get("template").map_err(http_error)?;
                     let data: Value = t.get("data").map_err(http_error)?;
+                    let decode_started = Instant::now();
                     let data_j: serde_json::Value = lua.from_value(data).map_err(http_error)?;
+                    if let Some(metrics) = metrics {
+                        metrics.add_json_decode_ns(decode_started.elapsed().as_nanos() as u64);
+                    }
+                    let render_started = Instant::now();
                     let html = view.render_named(&name, data_j).map_err(BoltError::view)?;
+                    if let Some(metrics) = metrics {
+                        metrics.add_template_ns(render_started.elapsed().as_nanos() as u64);
+                    }
                     (st, html, "text/html; charset=utf-8")
                 }
                 Some("redirect") => {

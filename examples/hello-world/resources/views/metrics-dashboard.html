@@ -1,0 +1,391 @@
+{% extends "layouts/base.html" %} {% block content %}
+<main class="relative min-h-screen overflow-hidden">
+  <div class="absolute inset-0 -z-10 bg-[radial-gradient(circle_at_top,_rgba(74,158,255,0.16),_transparent_28%),radial-gradient(circle_at_bottom_right,_rgba(34,197,94,0.08),_transparent_24%)] dark:bg-[radial-gradient(circle_at_top,_rgba(74,158,255,0.20),_transparent_30%),radial-gradient(circle_at_bottom_right,_rgba(34,197,94,0.10),_transparent_26%),linear-gradient(180deg,_#020617_0%,_#0f172a_55%,_#020617_100%)]"></div>
+
+  <div class="mx-auto flex min-h-screen w-full max-w-7xl items-center justify-center px-4 py-8 sm:px-6 lg:px-8">
+    <section class="w-full rounded-[2rem] border border-slate-200/80 bg-white/85 p-6 shadow-[0_30px_90px_rgba(15,23,42,0.10)] backdrop-blur dark:border-white/10 dark:bg-slate-900/70 dark:shadow-[0_30px_90px_rgba(0,0,0,0.30)] sm:p-8 lg:p-10">
+      <div class="flex flex-col gap-8">
+        <header class="flex flex-col gap-4 border-b border-slate-200 pb-5 dark:border-white/10 sm:flex-row sm:items-center sm:justify-between">
+          <div class="space-y-2">
+            <p class="text-sm font-medium uppercase tracking-[0.3em] text-bolt-700 dark:text-bolt-200">Bolt internals</p>
+            <h1 class="text-3xl font-semibold tracking-tight text-slate-950 dark:text-white sm:text-4xl">
+              Metrics dashboard
+            </h1>
+            <p class="max-w-2xl text-sm leading-6 text-slate-600 dark:text-slate-300 sm:text-base">
+              Lightweight counters from <code class="rounded bg-slate-100 px-1.5 py-0.5 text-xs text-slate-700 dark:bg-white/10 dark:text-slate-200">GET /__bolt/metrics</code> and
+              <code class="rounded bg-slate-100 px-1.5 py-0.5 text-xs text-slate-700 dark:bg-white/10 dark:text-slate-200">GET /__bolt/health</code>.
+            </p>
+          </div>
+          <div class="flex items-center gap-3">
+            <button
+              type="button"
+              id="theme-toggle"
+              class="inline-flex items-center justify-center rounded-full border border-slate-200 bg-slate-50 px-4 py-2 text-sm font-medium text-slate-700 transition hover:border-bolt-300 hover:text-slate-900 dark:border-white/10 dark:bg-white/5 dark:text-slate-200 dark:hover:border-bolt-300/40 dark:hover:bg-white/10 dark:hover:text-white"
+            >
+              Toggle theme
+            </button>
+            <a
+              href="/"
+              class="inline-flex items-center justify-center rounded-full bg-bolt-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-bolt-500"
+            >
+              Back home
+            </a>
+          </div>
+        </header>
+
+        <div class="grid gap-4 md:grid-cols-3 xl:grid-cols-6" id="summary-cards">
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Requests</p>
+            <p class="mt-2 text-2xl font-semibold text-slate-950 dark:text-white" data-metric="total_requests">0</p>
+          </div>
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Workers</p>
+            <p class="mt-2 text-2xl font-semibold text-slate-950 dark:text-white" data-metric="worker_count">0</p>
+          </div>
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Lua VMs</p>
+            <p class="mt-2 text-2xl font-semibold text-slate-950 dark:text-white" data-metric="lua_vm_count">0</p>
+          </div>
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Real Lua ms</p>
+            <p class="mt-2 text-2xl font-semibold text-slate-950 dark:text-white" data-metric="lua_real_ms_total">0.00</p>
+          </div>
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Response ms</p>
+            <p class="mt-2 text-2xl font-semibold text-slate-950 dark:text-white" data-metric="response_build_ms_total">0.00</p>
+          </div>
+        </div>
+
+        <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">DB query count</p>
+            <p class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="db_query_count">0</p>
+          </div>
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">DB avg ms</p>
+            <p class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="db_avg_ms_total">0.00</p>
+          </div>
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">DB pool wait ms</p>
+            <p class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="db_pool_wait_ms_total">0.00</p>
+          </div>
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Lua DB bridge wait ms</p>
+            <p class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="lua_db_bridge_wait_ms_total">0.00</p>
+          </div>
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">DB execute ms</p>
+            <p class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="db_execute_ms_total">0.00</p>
+          </div>
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">DB hold ms</p>
+            <p class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="db_connection_hold_ms_total">0.00</p>
+          </div>
+        </div>
+
+        <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Session loads</p>
+            <p class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="session_load_count">0</p>
+          </div>
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Session saves</p>
+            <p class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="session_save_count">0</p>
+          </div>
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Cache gets</p>
+            <p class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="cache_get_count">0</p>
+          </div>
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Cache sets</p>
+            <p class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="cache_set_count">0</p>
+          </div>
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Cache get avg ms</p>
+            <p class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="cache_get_avg_ms_total">0.00</p>
+          </div>
+        </div>
+
+        <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Router ms</p>
+            <p class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="router_ms_total">0.00</p>
+          </div>
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Middleware before ms</p>
+            <p class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="middleware_before_ms_total">0.00</p>
+          </div>
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Request parse ms</p>
+            <p class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="request_parse_ms_total">0.00</p>
+          </div>
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">JSON encode ms</p>
+            <p class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="json_encode_ms_total">0.00</p>
+          </div>
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">JSON decode ms</p>
+            <p class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="json_decode_ms_total">0.00</p>
+          </div>
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Template ms</p>
+            <p class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="template_ms_total">0.00</p>
+          </div>
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Queue dispatch ms</p>
+            <p class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="queue_dispatch_ms_total">0.00</p>
+          </div>
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Cache ms</p>
+            <p class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="cache_ms_total">0.00</p>
+          </div>
+          <div class="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Cache get ms</p>
+            <p class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="cache_get_ms_total">0.00</p>
+          </div>
+        </div>
+
+        <div class="grid gap-4 md:grid-cols-2">
+          <div class="rounded-[1.5rem] border border-slate-200 bg-slate-50 p-5 dark:border-white/10 dark:bg-slate-950/60">
+            <p class="text-sm font-semibold uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Slowest route</p>
+            <p class="mt-3 text-2xl font-semibold text-slate-950 dark:text-white" data-summary="slowest-route">No data</p>
+            <p class="mt-2 text-sm text-slate-600 dark:text-slate-300" data-summary="slowest-route-detail">Average latency across all routes.</p>
+          </div>
+          <div class="rounded-[1.5rem] border border-slate-200 bg-slate-50 p-5 dark:border-white/10 dark:bg-slate-950/60">
+            <p class="text-sm font-semibold uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Most errors</p>
+            <p class="mt-3 text-2xl font-semibold text-slate-950 dark:text-white" data-summary="error-route">No data</p>
+            <p class="mt-2 text-sm text-slate-600 dark:text-slate-300" data-summary="error-route-detail">Error count by route.</p>
+          </div>
+        </div>
+
+        <div class="grid gap-6 xl:grid-cols-[1.1fr_0.9fr]">
+          <div class="rounded-[1.5rem] border border-slate-200 bg-slate-50 p-5 dark:border-white/10 dark:bg-slate-950/60">
+            <div class="flex items-center justify-between">
+              <div>
+                <p class="text-sm font-semibold uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Route breakdown</p>
+                <p class="mt-2 text-sm text-slate-600 dark:text-slate-300">Requests, errors, and average latency by route.</p>
+              </div>
+              <span class="rounded-full border border-emerald-500/20 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-700 dark:text-emerald-300">Live</span>
+            </div>
+
+            <div class="mt-5 overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-white/10 dark:bg-white/5">
+              <table class="min-w-full divide-y divide-slate-200 dark:divide-white/10">
+                <thead class="bg-slate-50 dark:bg-white/5">
+                  <tr class="text-left text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">
+                    <th class="px-4 py-3 font-medium">Route</th>
+                    <th class="px-4 py-3 font-medium">Requests</th>
+                    <th class="px-4 py-3 font-medium">Errors</th>
+                    <th class="px-4 py-3 font-medium">Avg ms</th>
+                  </tr>
+                </thead>
+                <tbody id="route-rows" class="divide-y divide-slate-200 dark:divide-white/10">
+                  <tr>
+                    <td class="px-4 py-3 text-sm text-slate-500 dark:text-slate-400" colspan="4">Loading metrics…</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="space-y-6">
+            <div class="rounded-[1.5rem] border border-slate-200 bg-slate-50 p-5 dark:border-white/10 dark:bg-slate-950/60">
+              <p class="text-sm font-semibold uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Health</p>
+              <div class="mt-4 grid gap-3 sm:grid-cols-2">
+                <div class="rounded-2xl border border-slate-200 bg-white p-4 dark:border-white/10 dark:bg-white/5">
+                  <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Status</p>
+                  <p class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-health="status">Unknown</p>
+                </div>
+                <div class="rounded-2xl border border-slate-200 bg-white p-4 dark:border-white/10 dark:bg-white/5">
+                  <p class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Endpoint</p>
+                  <p class="mt-2 text-lg font-semibold text-slate-950 dark:text-white">/__bolt/health</p>
+                </div>
+              </div>
+              <div class="mt-4 text-sm text-slate-600 dark:text-slate-300" data-health="detail">
+                Waiting for health data.
+              </div>
+            </div>
+
+            <div class="rounded-[1.5rem] border border-slate-200 bg-slate-50 p-5 dark:border-white/10 dark:bg-slate-950/60">
+              <p class="text-sm font-semibold uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Response timings</p>
+              <dl class="mt-4 grid gap-3 sm:grid-cols-2">
+                <div class="rounded-2xl border border-slate-200 bg-white p-4 dark:border-white/10 dark:bg-white/5">
+                  <dt class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Session load</dt>
+                  <dd class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="session_load_ms_total">0.00</dd>
+                </div>
+                <div class="rounded-2xl border border-slate-200 bg-white p-4 dark:border-white/10 dark:bg-white/5">
+                  <dt class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Session save</dt>
+                  <dd class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="session_save_ms_total">0.00</dd>
+                </div>
+                <div class="rounded-2xl border border-slate-200 bg-white p-4 dark:border-white/10 dark:bg-white/5">
+                  <dt class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Real Lua</dt>
+                  <dd class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="lua_real_ms_total">0.00</dd>
+                </div>
+                <div class="rounded-2xl border border-slate-200 bg-white p-4 dark:border-white/10 dark:bg-white/5">
+                  <dt class="text-xs uppercase tracking-[0.25em] text-slate-500 dark:text-slate-400">Middleware after</dt>
+                  <dd class="mt-2 text-lg font-semibold text-slate-950 dark:text-white" data-metric="middleware_after_ms_total">0.00</dd>
+                </div>
+              </dl>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+</main>
+
+<script>
+  (() => {
+    const button = document.getElementById("theme-toggle");
+    if (!button) return;
+
+    const applyTheme = (theme) => {
+      document.documentElement.classList.toggle("dark", theme === "dark");
+      localStorage.setItem("bolt-theme", theme);
+    };
+
+    button.addEventListener("click", () => {
+      const next = document.documentElement.classList.contains("dark") ? "light" : "dark";
+      applyTheme(next);
+    });
+  })();
+
+  (() => {
+    const fmt = (value) => {
+      if (typeof value === "number") return value.toFixed(2);
+      return String(value ?? "0");
+    };
+
+    const setText = (selector, value) => {
+      const el = document.querySelector(selector);
+      if (el) el.textContent = value;
+    };
+
+    fetch("/__bolt/metrics", { headers: { Accept: "application/json" } })
+      .then((res) => res.json())
+      .then((data) => {
+          const direct = {
+            total_requests: data.total_requests,
+            worker_count: data.worker_count,
+            lua_vm_count: data.lua_vm_count,
+            router_ms_total: data.router_ms_total,
+            middleware_before_ms_total: data.middleware_before_ms_total,
+            middleware_after_ms_total: data.middleware_after_ms_total,
+            request_parse_ms_total: data.request_parse_ms_total,
+            json_encode_ms_total: data.json_encode_ms_total,
+            json_decode_ms_total: data.json_decode_ms_total,
+            lua_handler_ms_total: data.lua_handler_ms_total,
+            lua_real_ms_total: data.lua_real_ms_total,
+            response_build_ms_total: data.response_build_ms_total,
+            session_load_ms_total: data.session_load_ms_total,
+            session_save_ms_total: data.session_save_ms_total,
+            session_load_count: data.session_load_count,
+            session_save_count: data.session_save_count,
+            template_ms_total: data.template_ms_total,
+            queue_dispatch_ms_total: data.queue_dispatch_ms_total,
+            cache_ms_total: data.cache_ms_total,
+            cache_get_ms_total: data.cache_get_ms_total,
+            cache_get_avg_ms_total: data.cache_get_avg_ms_total,
+            cache_get_count: data.cache_get_count,
+            cache_set_count: data.cache_set_count,
+            db_query_count: data.db_query_count,
+            lua_db_bridge_wait_ms_total: data.lua_db_bridge_wait_ms_total,
+            db_avg_ms_total: data.db_avg_ms_total,
+            db_pool_wait_ms_total: data.db_pool_wait_ms_total,
+            db_execute_ms_total: data.db_execute_ms_total,
+            db_connection_hold_ms_total: data.db_connection_hold_ms_total,
+          };
+
+        Object.entries(direct).forEach(([key, value]) => {
+          const nodes = document.querySelectorAll(`[data-metric="${key}"]`);
+          nodes.forEach((node) => {
+            node.textContent = fmt(value);
+          });
+        });
+
+        const rows = document.getElementById("route-rows");
+        if (rows) {
+          const routes = Array.isArray(data.routes) ? data.routes : [];
+          const slowest = routes.reduce((acc, route) => {
+            if (!acc || (route.avg_latency_ms ?? 0) > (acc.avg_latency_ms ?? 0)) {
+              return route;
+            }
+            return acc;
+          }, null);
+          const mostErrors = routes.reduce((acc, route) => {
+            if (!acc || (route.errors ?? 0) > (acc.errors ?? 0)) {
+              return route;
+            }
+            return acc;
+          }, null);
+
+          if (slowest) {
+            setText(
+              '[data-summary="slowest-route"]',
+              `${slowest.method} ${slowest.path}`,
+            );
+            setText(
+              '[data-summary="slowest-route-detail"]',
+              `Avg ${fmt(slowest.avg_latency_ms)} ms · ${slowest.requests ?? 0} requests`,
+            );
+          } else {
+            setText('[data-summary="slowest-route"]', "No data");
+            setText('[data-summary="slowest-route-detail"]', "Average latency across all routes.");
+          }
+
+          if (mostErrors) {
+            setText(
+              '[data-summary="error-route"]',
+              `${mostErrors.method} ${mostErrors.path}`,
+            );
+            setText(
+              '[data-summary="error-route-detail"]',
+              `${mostErrors.errors ?? 0} errors · Avg ${fmt(mostErrors.avg_latency_ms)} ms`,
+            );
+          } else {
+            setText('[data-summary="error-route"]', "No data");
+            setText('[data-summary="error-route-detail"]', "Error count by route.");
+          }
+
+          rows.innerHTML = routes.length
+            ? routes
+                .map(
+                  (route) => `
+                    <tr>
+                      <td class="px-4 py-3">
+                        <div class="text-sm font-medium text-slate-950 dark:text-white">${route.method} ${route.path}</div>
+                        <div class="mt-1 text-xs text-slate-500 dark:text-slate-400">${route.source}${route.name ? ` · ${route.name}` : ""}</div>
+                      </td>
+                      <td class="px-4 py-3 text-sm text-slate-700 dark:text-slate-200">${route.requests}</td>
+                      <td class="px-4 py-3 text-sm text-slate-700 dark:text-slate-200">${route.errors}</td>
+                      <td class="px-4 py-3 text-sm text-slate-700 dark:text-slate-200">${fmt(route.avg_latency_ms)}</td>
+                    </tr>
+                  `,
+                )
+                .join("")
+            : '<tr><td class="px-4 py-3 text-sm text-slate-500 dark:text-slate-400" colspan="4">No routes registered yet.</td></tr>';
+        }
+      })
+      .catch(() => {
+        const rows = document.getElementById("route-rows");
+        if (rows) {
+          rows.innerHTML =
+            '<tr><td class="px-4 py-3 text-sm text-rose-600 dark:text-rose-300" colspan="4">Failed to load metrics.</td></tr>';
+        }
+      });
+
+    fetch("/__bolt/health", { headers: { Accept: "application/json" } })
+      .then((res) => res.json())
+      .then((data) => {
+        setText('[data-health="status"]', data.status || "healthy");
+        setText(
+          '[data-health="detail"]',
+          `Workers: ${data.workers ?? 0} · Lua VMs: ${data.lua_vms ?? 0} · ok: ${data.ok ? "true" : "false"}`,
+        );
+      })
+      .catch(() => {
+        setText('[data-health="status"]', "unavailable");
+        setText('[data-health="detail"]', "Unable to reach the health endpoint.");
+      });
+  })();
+</script>
+{% endblock %}

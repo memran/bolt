@@ -1,0 +1,11 @@
+[package]
+name = "bolt-view"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tera-based views for Bolt"
+
+[dependencies]
+tera.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true

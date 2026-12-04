@@ -1,0 +1,27 @@
+[package]
+name = "bolt-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "bolt CLI — new, run, start, stop, restart, reload, dev, routes, check"
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "bolt"
+path = "src/main.rs"
+
+[dependencies]
+bolt-core = { path = "../bolt-core" }
+bolt-http = { path = "../bolt-http" }
+bolt-lua = { path = "../bolt-lua" }
+bolt-view = { path = "../bolt-view" }
+bolt-db = { path = "../bolt-db" }
+bolt-dev = { path = "../bolt-dev" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "process", "signal"] }
+clap.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+dotenvy.workspace = true
