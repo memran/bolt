@@ -202,7 +202,7 @@ Each page shows one focused Lua example and the resulting output so you can see 
 
 The hello-world example includes a lightweight admin page at `/metrics-dashboard` that reads from:
 
-- `GET /__bolt/metrics`
+- `GET /__bolt/metrics` (requires `server.metrics = true`; enabled in the hello-world configs)
 - `GET /__bolt/health`
 
 It shows:

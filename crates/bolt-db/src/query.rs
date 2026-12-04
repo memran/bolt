@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
+const MAX_QUERY_CACHE_ENTRIES: usize = 1_024;
+
 static QUERY_CACHE: Lazy<RwLock<HashMap<String, CachedQuery>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
 
@@ -36,6 +38,15 @@ pub fn query_cache_set(key: String, ttl_secs: u64, value: Value) {
         return;
     };
     if let Ok(mut guard) = QUERY_CACHE.write() {
+        if !guard.contains_key(&key) && guard.len() >= MAX_QUERY_CACHE_ENTRIES {
+            let now = Instant::now();
+            guard.retain(|_, entry| entry.expires_at > now);
+            if guard.len() >= MAX_QUERY_CACHE_ENTRIES {
+                if let Some(oldest) = guard.keys().next().cloned() {
+                    guard.remove(&oldest);
+                }
+            }
+        }
         guard.insert(key, CachedQuery { expires_at, value });
     }
 }

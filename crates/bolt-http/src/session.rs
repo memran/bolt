@@ -17,6 +17,7 @@ use std::{
 };
 use uuid::Uuid;
 
+const MAX_MEMORY_SESSIONS: usize = 100_000;
 const HIDDEN_SESSION_KEY: &str = "_bolt_session";
 pub const SESSION_LOADER_KEY: &str = "_bolt_session_loader";
 const SQLITE_SESSION_DB: &str = "storage/sessions.sqlite";
@@ -191,10 +192,24 @@ impl SessionStore {
 
     pub async fn persist(&self, session: &SessionContext) -> Result<()> {
         match self {
-            SessionStore::Memory { sessions, .. } => {
+            SessionStore::Memory {
+                sessions,
+                lifetime_minutes,
+                ..
+            } => {
                 let mut guard = sessions
                     .write()
                     .map_err(|e| anyhow::anyhow!("session lock poisoned: {e}"))?;
+                if !guard.contains_key(&session.id) && guard.len() >= MAX_MEMORY_SESSIONS {
+                    guard.retain(|_, stored| {
+                        !session_is_expired(stored.updated_at, *lifetime_minutes)
+                    });
+                    if guard.len() >= MAX_MEMORY_SESSIONS {
+                        if let Some(key) = guard.keys().next().cloned() {
+                            guard.remove(&key);
+                        }
+                    }
+                }
                 guard.insert(
                     session.id.clone(),
                     MemorySession {
@@ -499,12 +514,12 @@ fn verify_hex(key: &[u8], message: &[u8], signature: &str) -> bool {
 }
 
 fn hex_decode(input: &str) -> Option<Vec<u8>> {
-    if input.len() % 2 != 0 {
+    if !input.len().is_multiple_of(2) {
         return None;
     }
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let high = (pair[0] as char).to_digit(16)?;
         let low = (pair[1] as char).to_digit(16)?;
         out.push(((high << 4) | low) as u8);

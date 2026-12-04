@@ -12,6 +12,8 @@ If a `[logging]` section is present in the selected profile config (`bolt.toml`,
 - rotation: `10 MiB`
 - redact keys: common sensitive names such as `password`, `token`, `secret`, `api_key`, `authorization`, `cookie`, and `session`
 
+Redaction also matches key variants such as `db_password`, `access_token`, and `client_secret`, and masks `key=value` / `key: value` assignments in free-text log messages. Structured values under configured keys are always replaced with `***`.
+
 ## Configuration
 
 ```toml

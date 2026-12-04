@@ -171,6 +171,16 @@ impl RouteRegistry {
         self.routes_snapshot()
     }
 
+    /// Look up one route by handler index without cloning the whole route table.
+    pub fn route_for_handler(&self, handler_index: usize) -> Option<RegisteredRoute> {
+        self.inner
+            .read()
+            .ok()?
+            .iter()
+            .find(|route| route.handler_index == handler_index)
+            .cloned()
+    }
+
     pub fn match_route(
         &self,
         method: RouteMethod,

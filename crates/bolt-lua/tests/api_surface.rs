@@ -172,18 +172,27 @@ fn utility_facades_expose_laravel_style_helpers() {
     let port = listener.local_addr().expect("listener addr").port();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept request");
+        let mut request = Vec::new();
         let mut buf = [0u8; 1024];
-        let _ = std::io::Read::read(&mut stream, &mut buf);
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = std::io::Read::read(&mut stream, &mut buf).expect("read request");
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buf[..read]);
+        }
         std::io::Write::write_all(
             &mut stream,
             b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok",
         )
         .expect("write response");
+        std::io::Write::flush(&mut stream).expect("flush response");
+        let _ = stream.shutdown(std::net::Shutdown::Write);
     });
 
     let script = format!(
         r#"
-        local http = Http:get("http://127.0.0.1:{port}/ping")
+        local http = Http:get("http://127.0.0.1:{port}/ping", {{ allow_private = true }})
         local date = Date:parse("2024-01-02")
         local validation = Validation:validate({{ name = "Ada" }}, {{ name = "required|string" }})
 

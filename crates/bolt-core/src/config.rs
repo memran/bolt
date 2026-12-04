@@ -50,6 +50,16 @@ pub struct ServerSection {
     pub trace_http: bool,
     #[serde(default)]
     pub zero_lua_ping: bool,
+    /// Serve `/__bolt/metrics`. Disabled by default to avoid exposing internals.
+    #[serde(default)]
+    pub metrics: bool,
+    /// Trust `X-Forwarded-For` / `X-Real-IP` from the connecting peer.
+    #[serde(default)]
+    pub trust_proxy: bool,
+    /// Number of trusted reverse proxies in front of Bolt. Used to pick the
+    /// client address from the right side of `X-Forwarded-For`.
+    #[serde(default = "default_trusted_proxy_hops")]
+    pub trusted_proxy_hops: usize,
 }
 
 impl Default for ServerSection {
@@ -61,6 +71,9 @@ impl Default for ServerSection {
             benchmark: false,
             trace_http: default_trace_http(),
             zero_lua_ping: false,
+            metrics: false,
+            trust_proxy: false,
+            trusted_proxy_hops: default_trusted_proxy_hops(),
         }
     }
 }
@@ -75,6 +88,10 @@ fn default_port() -> u16 {
 
 fn default_trace_http() -> bool {
     false
+}
+
+fn default_trusted_proxy_hops() -> usize {
+    1
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -587,6 +604,9 @@ fn warn_unknown_config_keys(value: &toml::Value, path: &Path) {
             "benchmark",
             "trace_http",
             "zero_lua_ping",
+            "metrics",
+            "trust_proxy",
+            "trusted_proxy_hops",
         ],
     );
     warn_table_keys(

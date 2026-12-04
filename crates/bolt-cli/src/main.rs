@@ -1,10 +1,12 @@
 use anyhow::{Context, Result};
-use bolt_core::AppConfig;
+use bolt_core::{AppConfig, DatabaseDriver};
 use bolt_db::DbPool;
 use bolt_lua::{CacheStore, LuaRuntimePool};
 use bolt_view::ViewEngine;
 use clap::{Parser, Subcommand};
 mod daemon;
+use serde_json::json;
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -193,6 +195,9 @@ port = 3000
 workers = "auto"
 trace_http = false
 zero_lua_ping = false
+metrics = false
+trust_proxy = false
+trusted_proxy_hops = 1
 
 [lua]
 vm_per_worker = true
@@ -251,6 +256,9 @@ port = 3000
 workers = "auto"
 trace_http = true
 zero_lua_ping = false
+metrics = false
+trust_proxy = false
+trusted_proxy_hops = 1
 
 [lua]
 vm_per_worker = true
@@ -310,6 +318,9 @@ workers = "auto"
 benchmark = true
 trace_http = false
 zero_lua_ping = true
+metrics = true
+trust_proxy = false
+trusted_proxy_hops = 1
 
 [lua]
 vm_per_worker = true
@@ -626,10 +637,51 @@ async fn cmd_migrate() -> Result<()> {
     if scripts.is_empty() {
         anyhow::bail!("no migrations found in migrations/ or schema.sql");
     }
+
+    let driver = db.driver();
+    db.execute_script(
+        "CREATE TABLE IF NOT EXISTS _bolt_migrations (\
+         name VARCHAR(255) PRIMARY KEY, applied_at VARCHAR(64) NOT NULL)",
+    )
+    .await
+    .context("create migration ledger")?;
+    let applied_rows = db
+        .query_json("SELECT name FROM _bolt_migrations", &[])
+        .await
+        .context("read migration ledger")?;
+    let applied: HashSet<String> = applied_rows
+        .iter()
+        .filter_map(|row| row.get("name").and_then(|value| value.as_str()))
+        .map(str::to_string)
+        .collect();
+
     for script in scripts {
+        let name = script
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| anyhow::anyhow!("invalid migration file name: {}", script.display()))?
+            .to_string();
+        if applied.contains(&name) {
+            tracing::info!("skipped {} (already applied)", script.display());
+            continue;
+        }
         let sql = fs::read_to_string(&script)
             .with_context(|| format!("read migration {}", script.display()))?;
         db.execute_script(&sql).await?;
+        let insert = match driver {
+            DatabaseDriver::Postgres => {
+                "INSERT INTO _bolt_migrations (name, applied_at) VALUES ($1, $2)"
+            }
+            DatabaseDriver::Sqlite | DatabaseDriver::Mysql => {
+                "INSERT INTO _bolt_migrations (name, applied_at) VALUES (?, ?)"
+            }
+        };
+        db.execute(
+            insert,
+            &[json!(name), json!(chrono::Utc::now().to_rfc3339())],
+        )
+        .await
+        .context("record applied migration")?;
         tracing::info!("applied {}", script.display());
     }
     Ok(())
@@ -754,7 +806,7 @@ mod tests {
     #[test]
     fn cli_defaults_to_run_when_no_subcommand_is_provided() {
         let cli = Cli::parse_from(["bolt"]);
-        assert!(matches!(cli.command, None));
+        assert!(cli.command.is_none());
     }
 
     #[test]

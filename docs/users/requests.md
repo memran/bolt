@@ -125,7 +125,13 @@ local u = req:url()     -- "/users/42?page=3"
 
 ### req:ip()
 
-Returns the client IP address from the `X-Forwarded-For` or `X-Real-Ip` headers, or `nil`.
+Returns the connecting socket IP address, or `nil` when it is unavailable. Proxy
+headers are ignored by default. If Bolt runs behind a trusted reverse proxy, set
+`server.trust_proxy = true`; only then does `req:ip()` use the `X-Forwarded-For`
+chain (or `X-Real-Ip`). `server.trusted_proxy_hops` (default `1`) selects the
+client entry from the right of the chain, so a client-supplied header cannot
+override the address appended by your proxy. Never enable this when clients can
+reach Bolt directly, because those headers are spoofable.
 
 ```lua
 local ip = req:ip()

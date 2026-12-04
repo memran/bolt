@@ -3,7 +3,7 @@
 mod response;
 mod session;
 
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::IntoResponse;
 use axum::Router;
@@ -53,6 +53,7 @@ pub async fn run_project(root: PathBuf, dev: bool, profile: Option<&str>) -> Res
     if runtime_config.server.benchmark {
         runtime_config.server.trace_http = false;
         runtime_config.server.zero_lua_ping = true;
+        runtime_config.server.metrics = true;
         runtime_config.logging.filter = "off".into();
         runtime_config.lua.hot_reload = false;
         runtime_config.lua.request_dump = false;
@@ -223,9 +224,12 @@ pub async fn run_project(root: PathBuf, dev: bool, profile: Option<&str>) -> Res
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| BoltError::io(e).with_context("bind server socket"))?;
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| BoltError::io(e).with_context("serve HTTP app"))?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .map_err(|e| BoltError::io(e).with_context("serve HTTP app"))?;
     Ok(())
 }
 
@@ -239,12 +243,18 @@ fn build_router(
     let nest_path = static_prefix.trim_end_matches('/').to_string();
     let static_router = Router::new().nest_service(nest_path.as_str(), ServeDir::new(static_dir));
 
+    let benchmark_enabled = state.config.server.benchmark;
+    let metrics_enabled = state.config.server.metrics;
     let mut api = Router::new();
     if zero_lua_ping {
         api = api.route("/api/ping", axum::routing::get(benchmark_ping));
     }
-    api = api.route("/db-rust", axum::routing::get(benchmark_db_rust));
-    api = api.route("/__bolt/metrics", axum::routing::get(metrics_handler));
+    if benchmark_enabled {
+        api = api.route("/db-rust", axum::routing::get(benchmark_db_rust));
+    }
+    if metrics_enabled {
+        api = api.route("/__bolt/metrics", axum::routing::get(metrics_handler));
+    }
     api = api.route("/__bolt/health", axum::routing::get(health_handler));
     let fallback_state = state.clone();
     let fallback = service_fn(move |request: axum::extract::Request| {
@@ -389,6 +399,16 @@ async fn handler_dispatch_with_state(
     let method = parts.method;
     let original = parts.uri;
     let headers = parts.headers;
+    let peer_ip = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip().to_string());
+    let client_ip = resolve_client_ip(
+        &headers,
+        peer_ip.as_deref(),
+        state.config.server.trust_proxy,
+        state.config.server.trusted_proxy_hops,
+    );
     let rm = match method.clone() {
         Method::GET => RouteMethod::Get,
         Method::POST => RouteMethod::Post,
@@ -405,12 +425,17 @@ async fn handler_dispatch_with_state(
     };
 
     let wants_html = accepts_html(&headers);
-    match dispatch_request(&state, method, rm, original, headers, body, wants_html).await {
+    match dispatch_request(
+        &state, method, rm, original, headers, body, wants_html, client_ip,
+    )
+    .await
+    {
         Ok(resp) => resp,
         Err(err) => error_response(err, state.dev, wants_html, state.config.lua.pretty_stack),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_request(
     state: &AppState,
     method: Method,
@@ -419,6 +444,7 @@ async fn dispatch_request(
     headers: HeaderMap,
     body: axum::body::Body,
     wants_html: bool,
+    client_ip: Option<String>,
 ) -> Result<axum::response::Response, DispatchError> {
     let path = original.path().to_string();
     let method_label = method.as_str().to_string();
@@ -435,6 +461,7 @@ async fn dispatch_request(
             original.query(),
             headers,
             wants_html,
+            client_ip,
         )
         .await;
     };
@@ -504,6 +531,7 @@ async fn dispatch_request(
     let download_root = state.root.clone();
     let method_for_worker = method_label.clone();
     let path_for_worker = path.clone();
+    let client_ip_for_worker = client_ip;
     let metrics_for_worker = metrics.clone();
     let metrics_for_worker_in_worker = metrics_for_worker.clone();
     let middleware_before_ns = middleware_before_started.elapsed().as_nanos() as u64;
@@ -522,6 +550,7 @@ async fn dispatch_request(
                 body,
                 Some(request_handle.clone()),
                 session_loader.clone(),
+                client_ip_for_worker,
                 metrics_for_worker_in_worker.clone(),
             )
             .map_err(|e| anyhow::anyhow!(e))?;
@@ -636,6 +665,7 @@ async fn handle_not_found(
     query: Option<&str>,
     headers: HeaderMap,
     wants_html: bool,
+    client_ip: Option<String>,
 ) -> Result<axum::response::Response, DispatchError> {
     let query_raw = query.unwrap_or("");
     let request_parse_started = Instant::now();
@@ -664,6 +694,7 @@ async fn handle_not_found(
     let route_ctx_for_worker = route_ctx.clone();
     let state_view = state.view.clone();
     let download_root = state.root.clone();
+    let client_ip_for_worker = client_ip;
     let metrics = state.metrics.clone();
     let metrics_for_worker = metrics.clone();
     let response = state
@@ -683,6 +714,7 @@ async fn handle_not_found(
                         axum::body::Body::empty(),
                         None,
                         None,
+                        client_ip_for_worker.clone(),
                         metrics.clone(),
                     )
                     .map_err(|e| anyhow::anyhow!(e))?;
@@ -1166,6 +1198,41 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn resolve_client_ip(
+    headers: &HeaderMap,
+    peer: Option<&str>,
+    trust_proxy: bool,
+    trusted_proxy_hops: usize,
+) -> Option<String> {
+    if !trust_proxy {
+        return peer.map(str::to_string);
+    }
+    if let Some(value) = headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+    {
+        let entries: Vec<&str> = value
+            .split(',')
+            .map(str::trim)
+            .filter(|value| value.parse::<std::net::IpAddr>().is_ok())
+            .collect();
+        if !entries.is_empty() {
+            let hops = trusted_proxy_hops.max(1);
+            let index = entries.len().saturating_sub(hops);
+            return Some(entries[index].to_string());
+        }
+    }
+    if let Some(value) = headers
+        .get("x-real-ip")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| value.parse::<std::net::IpAddr>().is_ok())
+    {
+        return Some(value.to_string());
+    }
+    peer.map(str::to_string)
+}
+
 fn request_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     let raw = headers
         .get(header::COOKIE)
@@ -1584,6 +1651,7 @@ fn build_req_table(
     body: axum::body::Body,
     request_handle: Option<tokio::runtime::Handle>,
     session_loader: Option<LazySessionLoader>,
+    client_ip: Option<String>,
     metrics: Arc<BoltMetrics>,
 ) -> mlua::Result<Value> {
     ensure_string_callable(lua)?;
@@ -1736,19 +1804,9 @@ fn build_req_table(
         })?,
     )?;
 
-    let headers_for_ip = headers.clone();
     t.set(
         "ip",
-        lua.create_function(move |_, (_req,): (Table,)| {
-            let ip = headers_for_ip
-                .get("x-forwarded-for")
-                .or_else(|| headers_for_ip.get("X-Forwarded-For"))
-                .or_else(|| headers_for_ip.get("x-real-ip"))
-                .or_else(|| headers_for_ip.get("X-Real-Ip"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            Ok(ip)
-        })?,
+        lua.create_function(move |_, (_req,): (Table,)| Ok(client_ip.clone()))?,
     )?;
 
     let body_for_json = body_loader.clone();
@@ -1869,14 +1927,22 @@ fn build_req_table(
 }
 
 fn ensure_string_callable(lua: &Lua) -> mlua::Result<()> {
+    let globals = lua.globals();
+    if globals
+        .get::<bool>("__bolt_string_callable")
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
     let mt = lua.create_table()?;
-    let string_lib: Table = lua.globals().get("string")?;
+    let string_lib: Table = globals.get("string")?;
     mt.set("__index", string_lib)?;
     mt.set(
         "__call",
         lua.create_function(|_, (value, _): (String, Value)| Ok(value))?,
     )?;
     lua.set_type_metatable::<LuaString>(Some(mt));
+    globals.set("__bolt_string_callable", true)?;
     Ok(())
 }
 
@@ -1977,6 +2043,29 @@ env = "dev"
     }
 
     #[test]
+    fn client_ip_ignores_proxy_headers_unless_trusted() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.9, 10.0.0.1"),
+        );
+        headers.insert("x-real-ip", HeaderValue::from_static("198.51.100.7"));
+
+        assert_eq!(
+            resolve_client_ip(&headers, Some("127.0.0.1"), false, 1),
+            Some("127.0.0.1".into())
+        );
+        assert_eq!(
+            resolve_client_ip(&headers, Some("127.0.0.1"), true, 1),
+            Some("10.0.0.1".into())
+        );
+        assert_eq!(
+            resolve_client_ip(&headers, Some("127.0.0.1"), true, 2),
+            Some("203.0.113.9".into())
+        );
+    }
+
+    #[test]
     fn query_values_are_percent_and_plus_decoded() {
         let query = parse_query("name=Ada+Lovelace&email=ada%40example.com&empty=");
         assert_eq!(
@@ -2021,6 +2110,7 @@ env = "dev"
                 ),
             ]),
             axum::body::Body::from(r#"{"name":"Bolt"}"#.to_string()),
+            None,
             None,
             None,
             metrics.clone(),
@@ -2141,6 +2231,7 @@ env = "dev"
             axum::body::Body::from(r#"{"name":"Bolt"}"#.to_string()),
             None,
             None,
+            None,
             metrics.clone(),
         )
         .expect("build request");
@@ -2198,6 +2289,7 @@ env = "dev"
             axum::body::Body::from(body.clone()),
             None,
             None,
+            None,
             metrics.clone(),
         )
         .expect("build request");
@@ -2249,6 +2341,7 @@ env = "dev"
                 serde_json::Value::String("multipart/form-data; boundary=boundary123".into()),
             )]),
             axum::body::Body::from(body.clone()),
+            None,
             None,
             None,
             metrics.clone(),
@@ -2520,6 +2613,7 @@ env = "dev"
                 )]),
                 axum::body::Body::empty(),
                 false,
+                None,
             )
             .await
             .expect("dispatch request")
@@ -2585,6 +2679,7 @@ env = "dev"
                 HeaderMap::new(),
                 axum::body::Body::empty(),
                 false,
+                None,
             )
             .await
             .expect("dispatch request")
@@ -2619,6 +2714,7 @@ env = "dev"
                 HeaderMap::new(),
                 axum::body::Body::empty(),
                 true,
+                None,
             )
             .await
             .expect("dispatch request")

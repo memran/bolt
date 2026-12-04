@@ -196,6 +196,7 @@ fn parse_context(value: JsonValue) -> Option<JsonValue> {
 }
 
 fn redact_record(record: &mut LogRecord, redact: &[String]) {
+    record.message = redact_message(&record.message, redact);
     if let Some(context) = record.context.as_mut() {
         redact_value(context, redact);
     }
@@ -207,6 +208,84 @@ fn redact_record(record: &mut LogRecord, redact: &[String]) {
             redact_value(value, redact);
         }
     }
+}
+
+fn redact_message(message: &str, redact: &[String]) -> String {
+    message
+        .split('\n')
+        .map(|line| redact_line(line, redact))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn redact_line(line: &str, redact: &[String]) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    loop {
+        let Some((key_start, separator, value_start)) = sensitive_assignment(rest, redact) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..value_start]);
+        let key = &rest[key_start..separator];
+        let mask_to_end =
+            rest[separator..value_start].contains(':') && is_header_like_secret(key, redact);
+        let tail = &rest[value_start..];
+        let end = if mask_to_end {
+            tail.len()
+        } else {
+            tail.find(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ';' | '"' | '\''))
+                .unwrap_or(tail.len())
+        };
+        out.push_str("***");
+        rest = &tail[end..];
+    }
+    out
+}
+
+fn sensitive_assignment(line: &str, redact: &[String]) -> Option<(usize, usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if !(bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'_' | b'-')) {
+            index += 1;
+            continue;
+        }
+        let key_start = index;
+        while index < bytes.len()
+            && (bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'_' | b'-'))
+        {
+            index += 1;
+        }
+        let key_end = index;
+        let mut separator = index;
+        while separator < bytes.len() && bytes[separator].is_ascii_whitespace() {
+            separator += 1;
+        }
+        if separator < bytes.len() && matches!(bytes[separator], b'=' | b':') {
+            let key = &line[key_start..key_end];
+            if is_sensitive_key(key, redact) {
+                let mut value_start = separator + 1;
+                while value_start < bytes.len() && bytes[value_start].is_ascii_whitespace() {
+                    value_start += 1;
+                }
+                return Some((key_start, separator, value_start));
+            }
+        }
+    }
+    None
+}
+
+fn is_header_like_secret(key: &str, redact: &[String]) -> bool {
+    let normalized = normalize_key(key);
+    redact.iter().any(|candidate| {
+        let candidate = normalize_key(candidate);
+        candidate == "authorization"
+            || candidate == "cookie"
+            || candidate == "setcookie"
+            || candidate == "session"
+            || (candidate.len() >= 4 && normalized.contains(&candidate))
+    })
 }
 
 fn redact_value(value: &mut JsonValue, redact: &[String]) {
@@ -234,9 +313,10 @@ fn redact_value(value: &mut JsonValue, redact: &[String]) {
 
 fn is_sensitive_key(key: &str, redact: &[String]) -> bool {
     let normalized = normalize_key(key);
-    redact
-        .iter()
-        .any(|candidate| normalize_key(candidate) == normalized)
+    redact.iter().any(|candidate| {
+        let candidate = normalize_key(candidate);
+        candidate.len() >= 3 && (normalized == candidate || normalized.contains(&candidate))
+    })
 }
 
 fn normalize_key(key: &str) -> String {
@@ -583,6 +663,28 @@ mod tests {
             "session".into(),
             "auth".into(),
         ]
+    }
+
+    #[test]
+    fn redaction_masks_message_assignments_and_key_variants() {
+        let mut record = LogRecord {
+            timestamp: "2026-05-15T00:00:00Z".into(),
+            level: "INFO".into(),
+            target: "bolt.lua".into(),
+            message: "login password=hunter2\nAuthorization: Bearer abc123\nok".into(),
+            context: None,
+            fields: BTreeMap::from([
+                ("db_password".into(), JsonValue::String("hunter2".into())),
+                ("access_token".into(), JsonValue::String("abc123".into())),
+            ]),
+        };
+
+        redact_record(&mut record, &default_sensitive_keys());
+
+        assert!(!record.message.contains("hunter2"));
+        assert!(!record.message.contains("abc123"));
+        assert_eq!(record.fields["db_password"], "***");
+        assert_eq!(record.fields["access_token"], "***");
     }
 
     #[test]

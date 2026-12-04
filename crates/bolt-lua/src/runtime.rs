@@ -28,6 +28,8 @@ use tera::{
 use tokio::task::JoinHandle;
 
 type BackgroundTasks = Arc<Mutex<Vec<JoinHandle<()>>>>;
+const MAX_MEMORY_CACHE_ENTRIES: usize = 10_000;
+const REDIS_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTH_SESSION_KEY: &str = "__bolt_auth";
 const AUTH_USER_ID_FIELD: &str = "user_id";
 const HIDDEN_SESSION_KEY: &str = "_bolt_session";
@@ -192,6 +194,15 @@ impl CacheStore {
                 let mut guard = entries
                     .write()
                     .map_err(|e| anyhow::anyhow!("cache lock poisoned: {e}"))?;
+                if !guard.contains_key(key) && guard.len() >= MAX_MEMORY_CACHE_ENTRIES {
+                    let now = Instant::now();
+                    guard.retain(|_, entry| entry.expires_at.is_none_or(|expires| expires > now));
+                    if guard.len() >= MAX_MEMORY_CACHE_ENTRIES {
+                        if let Some(oldest) = guard.keys().next().cloned() {
+                            guard.remove(&oldest);
+                        }
+                    }
+                }
                 guard.insert(key.to_string(), CacheEntry { value, expires_at });
                 metrics.add_cache_ns(started.elapsed().as_nanos() as u64);
                 Ok(())
@@ -297,8 +308,10 @@ impl RedisCache {
         let mut connections = Vec::with_capacity(slots);
         for _ in 0..slots {
             let mut connection = client
-                .get_connection()
+                .get_connection_with_timeout(REDIS_TIMEOUT)
                 .context("connect to redis cache backend")?;
+            let _ = connection.set_read_timeout(Some(REDIS_TIMEOUT));
+            let _ = connection.set_write_timeout(Some(REDIS_TIMEOUT));
             let _: String = redis::cmd("PING")
                 .query(&mut connection)
                 .context("ping redis cache backend")?;
@@ -329,8 +342,10 @@ impl RedisCache {
         if guard.is_none() {
             let mut connection = self
                 .client
-                .get_connection()
+                .get_connection_with_timeout(REDIS_TIMEOUT)
                 .context("connect to redis cache backend")?;
+            let _ = connection.set_read_timeout(Some(REDIS_TIMEOUT));
+            let _ = connection.set_write_timeout(Some(REDIS_TIMEOUT));
             let _: String = redis::cmd("PING")
                 .query(&mut connection)
                 .context("ping redis cache backend")?;
@@ -394,12 +409,26 @@ impl RedisCache {
     fn flush(&self) -> Result<usize> {
         let pattern = format!("{}:*", self.namespace);
         self.with_connection(|conn| {
-            let keys: Vec<String> = conn.keys(pattern)?;
-            if keys.is_empty() {
-                return Ok(0);
+            let mut cursor = 0u64;
+            let mut removed = 0usize;
+            loop {
+                let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+                    .arg(cursor)
+                    .arg("MATCH")
+                    .arg(&pattern)
+                    .arg("COUNT")
+                    .arg(500)
+                    .query(conn)?;
+                if !keys.is_empty() {
+                    let deleted: i32 = conn.del(keys)?;
+                    removed = removed.saturating_add(deleted.max(0) as usize);
+                }
+                cursor = next;
+                if cursor == 0 {
+                    break;
+                }
             }
-            let removed: i32 = conn.del(keys)?;
-            Ok(removed.max(0) as usize)
+            Ok(removed)
         })
     }
 }
@@ -2959,6 +2988,10 @@ impl LuaRuntimePool {
         self.workers.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.workers.is_empty()
+    }
+
     pub async fn bootstrap(&self, app_entry: &Path) -> Result<()> {
         let mut canonical_routes: Option<RouteRegistry> = None;
         let mut serve_port = None;
@@ -3053,11 +3086,7 @@ impl LuaRuntimePool {
     }
 
     pub fn route_context(&self, handler_idx: usize, method: &str, path: &str) -> String {
-        let route = self
-            .routes
-            .list()
-            .into_iter()
-            .find(|route| route.handler_index == handler_idx);
+        let route = self.routes.route_for_handler(handler_idx);
         match route {
             Some(route) => format!(
                 "while executing route {method} {path} ({})",

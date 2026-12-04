@@ -19,6 +19,9 @@ env = "dev"
 host = "0.0.0.0"
 port = 3000
 workers = "auto"
+metrics = false
+trust_proxy = false
+trusted_proxy_hops = 1
 
 [lua]
 vm_per_worker = true
@@ -63,6 +66,8 @@ dir = "public"
 ```
 
 `driver` can be `postgres`, `sqlite`, `mysql`, or `mariadb`/`mysqldb` as a MySQL alias.
+
+`server.metrics` exposes `/__bolt/metrics`; it defaults to `false` and is enabled automatically in benchmark mode. `server.trust_proxy` makes `req:ip()` read `X-Forwarded-For`/`X-Real-IP`; leave it `false` unless Bolt is only reachable through a trusted reverse proxy. When enabled, `server.trusted_proxy_hops` controls how many entries are skipped from the right of `X-Forwarded-For` (default `1`).
 
 Current MVP support covers loading the selected profile config, reading the server config, selecting the view directory, sizing the Lua runtime pool, configuring logging, and wiring the static prefix/dir.
 

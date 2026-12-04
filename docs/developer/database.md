@@ -50,3 +50,13 @@ local active_users = DB:table("users")
 ```
 
 Query builder SQL is compiled in Rust and all values are bound as parameters.
+
+Result mapping notes:
+
+- `query_one` uses a single-row fetch rather than loading the full result set.
+- PostgreSQL `NUMERIC` and MySQL `DECIMAL` values are returned as strings so money and high-precision values are not rounded through `f64`.
+- PostgreSQL `BYTEA` and SQLite `BLOB` values are returned as arrays of byte values. MySQL/MariaDB BLOB values that are valid UTF-8 are returned as strings; other binary values become byte arrays.
+- PostgreSQL `UUID` values are returned as strings.
+- PostgreSQL `TIMESTAMPTZ`, `TIMESTAMP`, `DATE`, and `TIME` values and MySQL `DATETIME`, `DATE`, and `TIME` values are returned as strings.
+- MySQL `JSON` columns are parsed into tables. MariaDB stores JSON as `LONGTEXT`, so those values are returned as JSON strings.
+- `query` is capped at 100,000 rows and returns an error beyond that; use `LIMIT` and pagination for large tables.

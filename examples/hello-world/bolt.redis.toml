@@ -9,6 +9,9 @@ workers = "auto"
 benchmark = false
 trace_http = false
 zero_lua_ping = false
+metrics = true
+trust_proxy = false
+trusted_proxy_hops = 1
 
 [lua]
 vm_per_worker = true

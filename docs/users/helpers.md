@@ -202,7 +202,15 @@ Collection instances expose:
 | `Http:delete` | `Http:delete(url, options?)` | DELETE request |
 | `Http:head` | `Http:head(url, options?)` | HEAD request |
 
-The HTTP client is intentionally lightweight and supports both `http://` and `https://` URLs.
+The HTTP client is intentionally lightweight and supports both `http://` and `https://` URLs. Request bodies and responses are capped at 16 MiB, methods and header values are validated, and `Host`, `Content-Length`, `Transfer-Encoding`, and `Connection` are managed by Bolt.
+
+Calls are synchronous: one outbound request occupies the calling Lua worker until it completes. The default timeout is 5 seconds; pass `timeout = milliseconds` to lower it. Size `server.workers` for the number of simultaneous external calls the app should support.
+
+Private, loopback, link-local, multicast, and other reserved addresses are blocked by default to prevent SSRF. Pass `allow_private = true` in the options table when the app intentionally calls an internal service:
+
+```lua
+local res = Http:get("http://127.0.0.1:9000/health", { allow_private = true, timeout = 2000 })
+```
 
 ## Session and Auth
 

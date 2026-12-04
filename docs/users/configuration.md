@@ -30,6 +30,9 @@ workers = "auto"
 benchmark = false
 trace_http = false
 zero_lua_ping = false
+metrics = false
+trust_proxy = false
+trusted_proxy_hops = 1
 
 [lua]
 vm_per_worker = true
@@ -79,6 +82,9 @@ dir = "public"
 | `server.benchmark` | Convenience switch for benchmark-safe defaults | `false` |
 | `server.trace_http` | Enable HTTP trace middleware | `false` |
 | `server.zero_lua_ping` | Serve `/api/ping` from Rust for benchmarks | `false` |
+| `server.metrics` | Serve `/__bolt/metrics` | `false` |
+| `server.trust_proxy` | Trust `X-Forwarded-For` / `X-Real-IP` for `req:ip()` | `false` |
+| `server.trusted_proxy_hops` | Number of trusted proxies used to read `X-Forwarded-For` from the right | `1` |
 | `lua.vm_per_worker` | Prefer one Lua VM lane per worker | `true` |
 | `lua.preload` | Preload Lua app/modules at boot | `true` |
 | `lua.hot_reload` | Enable dev file watching/restart | `false` |
@@ -109,7 +115,7 @@ If you want a zero-Lua comparison endpoint for `/api/ping`, set `server.zero_lua
 
 The hello-world example also exposes `GET /api/ping-lua` as a pure Lua comparison route with no middleware, so you can measure the Lua route path separately from the Rust-only `GET /api/ping` benchmark route.
 
-You can also set `server.benchmark = true` to flip the benchmark-safe defaults in one place. It disables HTTP tracing, enables the Rust `/api/ping` path, turns logging off, and suppresses Lua request dumps and pretty stack rendering.
+You can also set `server.benchmark = true` to flip the benchmark-safe defaults in one place. It disables HTTP tracing, enables the Rust `/api/ping`, `/db-rust`, and metrics endpoints, turns logging off, and suppresses Lua request dumps and pretty stack rendering. Outside benchmark mode, `/db-rust` is not registered and `/__bolt/metrics` is only available when `server.metrics = true`. Set `server.trust_proxy = true` only when a trusted reverse proxy is the only way clients can reach Bolt.
 
 In benchmark mode Bolt also skips request session loading and persistence, so Lua route tests measure handler/runtime overhead instead of disk-backed session work. The metrics dashboard breaks DB work into query count, average ms, pool wait ms, execute ms, connection hold ms, and Lua DB bridge wait ms so you can see where the database cost lands. `db_pool_wait_ms_total` is the actual connection-pool wait; `lua_db_bridge_wait_ms_total` is the Lua-to-Rust DB call time for the benchmark bridge.
 

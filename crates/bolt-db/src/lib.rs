@@ -2,8 +2,9 @@
 
 mod query;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use bolt_core::{AppConfig, BoltMetrics, DatabaseDriver};
+use futures_util::TryStreamExt;
 use serde_json::Value;
 use sqlx::{
     mysql::{MySqlPool, MySqlPoolOptions},
@@ -16,6 +17,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
+
+const MAX_QUERY_ROWS: usize = 100_000;
 
 pub use query::{
     compile_count, compile_delete, compile_insert, compile_select, compile_update, query_cache_get,
@@ -161,8 +164,11 @@ impl DbPool {
     }
 
     pub async fn query_one_json(&self, sql: &str, params: &[Value]) -> Result<Option<Value>> {
-        let rows = self.query_json(sql, params).await?;
-        Ok(rows.into_iter().next())
+        match self {
+            DbPool::Postgres(pool) => query_one_pg_acquired(pool, sql, params).await,
+            DbPool::Sqlite(pool) => query_one_sqlite_acquired(pool, sql, params).await,
+            DbPool::Mysql(pool) => query_one_mysql_acquired(pool, sql, params).await,
+        }
     }
 
     pub async fn query_one_json_with_metrics(
@@ -171,8 +177,18 @@ impl DbPool {
         sql: &str,
         params: &[Value],
     ) -> Result<Option<Value>> {
-        let rows = self.query_json_with_metrics(metrics, sql, params).await?;
-        Ok(rows.into_iter().next())
+        metrics.add_db_query_count();
+        match self {
+            DbPool::Postgres(pool) => {
+                query_one_pg_acquired_with_metrics(pool, metrics, sql, params).await
+            }
+            DbPool::Sqlite(pool) => {
+                query_one_sqlite_acquired_with_metrics(pool, metrics, sql, params).await
+            }
+            DbPool::Mysql(pool) => {
+                query_one_mysql_acquired_with_metrics(pool, metrics, sql, params).await
+            }
+        }
     }
 
     pub async fn execute(&self, sql: &str, params: &[Value]) -> Result<u64> {
@@ -204,20 +220,8 @@ impl DbPool {
     }
 
     pub async fn execute_script(&self, sql: &str) -> Result<()> {
-        for stmt in split_sql_statements(sql) {
-            match self {
-                DbPool::Postgres(p) => {
-                    exec_pg_acquired(p, &stmt, &[]).await?;
-                }
-                DbPool::Sqlite(p) => {
-                    exec_sqlite_acquired(p, &stmt, &[]).await?;
-                }
-                DbPool::Mysql(p) => {
-                    exec_mysql_acquired(p, &stmt, &[]).await?;
-                }
-            }
-        }
-        Ok(())
+        let statements = split_sql_statements(sql, self.driver());
+        self.execute_script_statements(&statements).await
     }
 
     pub async fn execute_script_with_metrics(
@@ -225,21 +229,22 @@ impl DbPool {
         metrics: &BoltMetrics,
         sql: &str,
     ) -> Result<()> {
-        for stmt in split_sql_statements(sql) {
+        let statements = split_sql_statements(sql, self.driver());
+        for _ in &statements {
             metrics.add_db_query_count();
-            match self {
-                DbPool::Postgres(pool) => {
-                    exec_pg_acquired_with_metrics(pool, metrics, &stmt, &[]).await?;
-                }
-                DbPool::Sqlite(pool) => {
-                    exec_sqlite_acquired_with_metrics(pool, metrics, &stmt, &[]).await?;
-                }
-                DbPool::Mysql(pool) => {
-                    exec_mysql_acquired_with_metrics(pool, metrics, &stmt, &[]).await?;
-                }
-            }
         }
-        Ok(())
+        self.execute_script_statements(&statements).await
+    }
+
+    async fn execute_script_statements(&self, statements: &[String]) -> Result<()> {
+        if statements.is_empty() {
+            return Ok(());
+        }
+        match self {
+            DbPool::Postgres(pool) => execute_script_pg(pool, statements).await,
+            DbPool::Sqlite(pool) => execute_script_sqlite(pool, statements).await,
+            DbPool::Mysql(pool) => execute_script_mysql(pool, statements).await,
+        }
     }
 
     pub fn driver(&self) -> DatabaseDriver {
@@ -296,6 +301,169 @@ impl DbPool {
             }
         }
     }
+}
+
+fn skip_leading_sql_comments(mut statement: &str) -> &str {
+    loop {
+        let trimmed = statement.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("--") {
+            statement = rest.split_once('\n').map_or("", |(_, rest)| rest);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            statement = rest.split_once('\n').map_or("", |(_, rest)| rest);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/*") {
+            if let Some(end) = rest.find("*/") {
+                statement = &rest[end + 2..];
+                continue;
+            }
+        }
+        return trimmed;
+    }
+}
+
+fn has_transaction_control(statement: &str) -> bool {
+    let keyword = skip_leading_sql_comments(statement)
+        .trim_start_matches(|ch: char| ch.is_whitespace() || ch == ';')
+        .split(|ch: char| ch.is_whitespace() || ch == '(' || ch == ';')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    matches!(
+        keyword.as_str(),
+        "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "END"
+    )
+}
+
+fn requires_no_transaction(statement: &str) -> bool {
+    let statement = skip_leading_sql_comments(statement).to_ascii_uppercase();
+    [
+        "CREATE INDEX CONCURRENTLY",
+        "CREATE UNIQUE INDEX CONCURRENTLY",
+        "VACUUM",
+        "CREATE DATABASE",
+        "DROP DATABASE",
+        "CREATE TABLESPACE",
+        "DROP TABLESPACE",
+        "ALTER SYSTEM",
+        "REINDEX",
+        "CLUSTER",
+        "DISCARD",
+        "CHECKPOINT",
+    ]
+    .iter()
+    .any(|prefix| statement.starts_with(prefix))
+}
+
+fn should_wrap_script(statements: &[String]) -> bool {
+    !statements
+        .iter()
+        .any(|statement| has_transaction_control(statement) || requires_no_transaction(statement))
+}
+
+async fn execute_script_pg(pool: &PgPool, statements: &[String]) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    let wrap = should_wrap_script(statements);
+    if wrap {
+        sqlx::query("BEGIN").execute(conn.as_mut()).await?;
+    }
+    for statement in statements {
+        if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+            .execute(conn.as_mut())
+            .await
+        {
+            if !wrap
+                || sqlx::query("ROLLBACK")
+                    .execute(conn.as_mut())
+                    .await
+                    .is_err()
+            {
+                conn.close_on_drop();
+            }
+            return Err(error.into());
+        }
+    }
+    if wrap {
+        if let Err(error) = sqlx::query("COMMIT").execute(conn.as_mut()).await {
+            conn.close_on_drop();
+            return Err(error.into());
+        }
+    } else {
+        // The script manages its own transaction; never return a connection
+        // with unknown transaction state to the pool.
+        conn.close_on_drop();
+    }
+    Ok(())
+}
+
+async fn execute_script_sqlite(pool: &SqlitePool, statements: &[String]) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    let wrap = should_wrap_script(statements);
+    if wrap {
+        sqlx::query("BEGIN").execute(conn.as_mut()).await?;
+    }
+    for statement in statements {
+        if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+            .execute(conn.as_mut())
+            .await
+        {
+            if !wrap
+                || sqlx::query("ROLLBACK")
+                    .execute(conn.as_mut())
+                    .await
+                    .is_err()
+            {
+                conn.close_on_drop();
+            }
+            return Err(error.into());
+        }
+    }
+    if wrap {
+        if let Err(error) = sqlx::query("COMMIT").execute(conn.as_mut()).await {
+            conn.close_on_drop();
+            return Err(error.into());
+        }
+    } else {
+        conn.close_on_drop();
+    }
+    Ok(())
+}
+
+async fn execute_script_mysql(pool: &MySqlPool, statements: &[String]) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    let wrap = should_wrap_script(statements);
+    if wrap {
+        sqlx::query("START TRANSACTION")
+            .execute(conn.as_mut())
+            .await?;
+    }
+    for statement in statements {
+        if let Err(error) = sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+            .execute(conn.as_mut())
+            .await
+        {
+            if !wrap
+                || sqlx::query("ROLLBACK")
+                    .execute(conn.as_mut())
+                    .await
+                    .is_err()
+            {
+                conn.close_on_drop();
+            }
+            return Err(error.into());
+        }
+    }
+    if wrap {
+        if let Err(error) = sqlx::query("COMMIT").execute(conn.as_mut()).await {
+            conn.close_on_drop();
+            return Err(error.into());
+        }
+    } else {
+        conn.close_on_drop();
+    }
+    Ok(())
 }
 
 impl DbTransaction {
@@ -356,15 +524,18 @@ impl DbTransaction {
             .take()
             .ok_or_else(|| anyhow::anyhow!("transaction already closed"))?;
         let result = match &mut conn {
-            DbTransactionInner::Postgres(conn) => {
-                sqlx::query(stmt).execute(conn.as_mut()).await.map(|_| ())
-            }
-            DbTransactionInner::Sqlite(conn) => {
-                sqlx::query(stmt).execute(conn.as_mut()).await.map(|_| ())
-            }
-            DbTransactionInner::Mysql(conn) => {
-                sqlx::query(stmt).execute(conn.as_mut()).await.map(|_| ())
-            }
+            DbTransactionInner::Postgres(conn) => sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .execute(conn.as_mut())
+                .await
+                .map(|_| ()),
+            DbTransactionInner::Sqlite(conn) => sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .execute(conn.as_mut())
+                .await
+                .map(|_| ()),
+            DbTransactionInner::Mysql(conn) => sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .execute(conn.as_mut())
+                .await
+                .map(|_| ()),
         };
         if result.is_err() {
             // Never return a connection with an unknown transaction state to the pool.
@@ -426,13 +597,41 @@ fn pg_value_to_json(
             .try_get::<Option<i64>, _>(i)?
             .map(|n| Value::Number(n.into()))
             .unwrap_or(Value::Null),
-        "FLOAT4" | "FLOAT8" | "NUMERIC" => row
+        "FLOAT4" | "FLOAT8" => row
             .try_get::<Option<f64>, _>(i)?
             .and_then(|f| serde_json::Number::from_f64(f).map(Value::Number))
             .unwrap_or(Value::Null),
-        "TEXT" | "VARCHAR" | "BPCHAR" | "NAME" | "UUID" => row
+        "NUMERIC" => row
+            .try_get::<Option<sqlx::types::BigDecimal>, _>(i)?
+            .map(|value| Value::String(value.to_string()))
+            .unwrap_or(Value::Null),
+        "TEXT" | "VARCHAR" | "BPCHAR" | "NAME" => row
             .try_get::<Option<String>, _>(i)?
             .map(Value::String)
+            .unwrap_or(Value::Null),
+        "UUID" => row
+            .try_get::<Option<sqlx::types::Uuid>, _>(i)?
+            .map(|value| Value::String(value.to_string()))
+            .unwrap_or(Value::Null),
+        "BYTEA" => row
+            .try_get::<Option<Vec<u8>>, _>(i)?
+            .map(bytes_to_json_value)
+            .unwrap_or(Value::Null),
+        "TIMESTAMPTZ" => row
+            .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(i)?
+            .map(|value| Value::String(value.to_rfc3339()))
+            .unwrap_or(Value::Null),
+        "TIMESTAMP" => row
+            .try_get::<Option<chrono::NaiveDateTime>, _>(i)?
+            .map(|value| Value::String(value.format("%Y-%m-%dT%H:%M:%S%.f").to_string()))
+            .unwrap_or(Value::Null),
+        "DATE" => row
+            .try_get::<Option<chrono::NaiveDate>, _>(i)?
+            .map(|value| Value::String(value.to_string()))
+            .unwrap_or(Value::Null),
+        "TIME" => row
+            .try_get::<Option<chrono::NaiveTime>, _>(i)?
+            .map(|value| Value::String(value.to_string()))
             .unwrap_or(Value::Null),
         "JSON" | "JSONB" => row.try_get::<Option<Value>, _>(i)?.unwrap_or(Value::Null),
         _ => row
@@ -473,17 +672,72 @@ async fn query_pg_acquired(pool: &PgPool, sql: &str, params: &[Value]) -> Result
     out
 }
 
+async fn query_one_pg_acquired_with_metrics(
+    pool: &PgPool,
+    metrics: &BoltMetrics,
+    sql: &str,
+    params: &[Value],
+) -> Result<Option<Value>> {
+    let wait_started = Instant::now();
+    let conn = pool.acquire().await?;
+    metrics.add_db_pool_wait_ns(wait_started.elapsed().as_nanos() as u64);
+    let acquire_started = Instant::now();
+    let out = {
+        let mut conn = conn;
+        query_one_pg_conn(&mut conn, sql, params).await
+    };
+    let hold_ns = acquire_started.elapsed().as_nanos() as u64;
+    metrics.add_db_connection_hold_ns(hold_ns);
+    if out.is_ok() {
+        metrics.add_db_execute_ns(hold_ns);
+    }
+    out
+}
+
+async fn query_one_pg_acquired(
+    pool: &PgPool,
+    sql: &str,
+    params: &[Value],
+) -> Result<Option<Value>> {
+    let conn = pool.acquire().await?;
+    let out = {
+        let mut conn = conn;
+        query_one_pg_conn(&mut conn, sql, params).await
+    };
+    out
+}
+
+async fn query_one_pg_conn(
+    conn: &mut PoolConnection<sqlx::Postgres>,
+    sql: &str,
+    params: &[Value],
+) -> Result<Option<Value>> {
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
+    for p in params {
+        q = bind_pg(q, p)?;
+    }
+    let row = q.fetch_optional(conn.as_mut()).await?;
+    row.as_ref().map(row_to_json).transpose()
+}
+
 async fn query_pg_conn(
     conn: &mut PoolConnection<sqlx::Postgres>,
     sql: &str,
     params: &[Value],
 ) -> Result<Vec<Value>> {
-    let mut q = sqlx::query(sql);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
     for p in params {
         q = bind_pg(q, p)?;
     }
-    let rows = q.fetch_all(conn.as_mut()).await?;
-    rows.iter().map(row_to_json).collect()
+    let mut rows = q.fetch(conn.as_mut());
+    let mut out = Vec::new();
+    while let Some(row) = rows.try_next().await? {
+        if out.len() >= MAX_QUERY_ROWS {
+            bail!("query returned more than {MAX_QUERY_ROWS} rows");
+        }
+        out.push(row_to_json(&row)?);
+    }
+    Ok(out)
 }
 
 fn bind_pg<'q>(
@@ -543,7 +797,7 @@ async fn exec_pg_conn(
     sql: &str,
     params: &[Value],
 ) -> Result<u64> {
-    let mut q = sqlx::query(sql);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
     for p in params {
         q = bind_pg(q, p)?;
     }
@@ -565,18 +819,44 @@ fn sqlite_row_to_json(row: &sqlx::sqlite::SqliteRow) -> Result<Value> {
                 .try_get::<Option<f64>, _>(i)?
                 .and_then(|f| serde_json::Number::from_f64(f).map(Value::Number))
                 .unwrap_or(Value::Null),
-            "TEXT" | "BLOB" => row
+            "TEXT" => row
                 .try_get::<Option<String>, _>(i)?
                 .map(Value::String)
                 .unwrap_or(Value::Null),
-            _ => row
-                .try_get::<Option<String>, _>(i)?
-                .map(Value::String)
+            "BLOB" => row
+                .try_get::<Option<Vec<u8>>, _>(i)?
+                .map(bytes_to_json_value)
                 .unwrap_or(Value::Null),
+            _ => {
+                // SQLite reports NULL type metadata for expressions, so probe
+                // compatible Rust types instead of assuming text.
+                if let Ok(value) = row.try_get::<Option<i64>, _>(i) {
+                    value
+                        .map(|number| Value::Number(number.into()))
+                        .unwrap_or(Value::Null)
+                } else if let Ok(value) = row.try_get::<Option<f64>, _>(i) {
+                    value
+                        .and_then(|number| serde_json::Number::from_f64(number).map(Value::Number))
+                        .unwrap_or(Value::Null)
+                } else if let Ok(value) = row.try_get::<Option<String>, _>(i) {
+                    value.map(Value::String).unwrap_or(Value::Null)
+                } else if let Ok(value) = row.try_get::<Option<Vec<u8>>, _>(i) {
+                    value.map(bytes_to_json_value).unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                }
+            }
         };
         map.insert(name, v);
     }
     Ok(Value::Object(map))
+}
+
+fn mysql_naive_datetime_json(row: &sqlx::mysql::MySqlRow, i: usize) -> Result<Value> {
+    Ok(row
+        .try_get::<Option<chrono::NaiveDateTime>, _>(i)?
+        .map(|value| Value::String(value.format("%Y-%m-%dT%H:%M:%S%.f").to_string()))
+        .unwrap_or(Value::Null))
 }
 
 fn mysql_row_to_json(row: &sqlx::mysql::MySqlRow) -> Result<Value> {
@@ -593,21 +873,47 @@ fn mysql_row_to_json(row: &sqlx::mysql::MySqlRow) -> Result<Value> {
                 .try_get::<Option<i64>, _>(i)?
                 .map(|n| Value::Number(n.into()))
                 .unwrap_or(Value::Null),
-            "FLOAT" | "DOUBLE" | "DECIMAL" => row
+            "FLOAT" | "DOUBLE" => row
                 .try_get::<Option<f64>, _>(i)?
                 .and_then(|f| serde_json::Number::from_f64(f).map(Value::Number))
+                .unwrap_or(Value::Null),
+            "DECIMAL" => row
+                .try_get::<Option<sqlx::types::BigDecimal>, _>(i)?
+                .map(|value| Value::String(value.to_string()))
                 .unwrap_or(Value::Null),
             "BOOL" | "BOOLEAN" => row
                 .try_get::<Option<bool>, _>(i)?
                 .map(Value::Bool)
                 .unwrap_or(Value::Null),
-            "TEXT" | "VARCHAR" | "CHAR" | "ENUM" | "SET" | "JSON" | "DATE" | "DATETIME"
-            | "TIMESTAMP" => row
+            "JSON" => row
+                .try_get::<Option<String>, _>(i)?
+                .map(|raw| serde_json::from_str(&raw).unwrap_or_else(|_| Value::String(raw)))
+                .unwrap_or(Value::Null),
+            "TEXT" | "VARCHAR" | "CHAR" | "ENUM" | "SET" => row
                 .try_get::<Option<String>, _>(i)?
                 .map(Value::String)
                 .unwrap_or(Value::Null),
+            "DATE" => row
+                .try_get::<Option<chrono::NaiveDate>, _>(i)?
+                .map(|value| Value::String(value.to_string()))
+                .unwrap_or(Value::Null),
+            "TIME" => row
+                .try_get::<Option<chrono::NaiveTime>, _>(i)?
+                .map(|value| Value::String(value.to_string()))
+                .unwrap_or(Value::Null),
+            "DATETIME" => mysql_naive_datetime_json(row, i)?,
+            "TIMESTAMP" => match row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(i) {
+                Ok(value) => value
+                    .map(|value| Value::String(value.to_rfc3339()))
+                    .unwrap_or(Value::Null),
+                Err(_) => mysql_naive_datetime_json(row, i)?,
+            },
             "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" | "VARBINARY" | "BINARY" => {
-                if let Ok(Some(bytes)) = row.try_get::<Option<Vec<u8>>, _>(i) {
+                // MariaDB reports JSON/LONGTEXT as BLOB in the protocol. Prefer
+                // valid UTF-8 text, then fall back to a byte array.
+                if let Ok(Some(text)) = row.try_get::<Option<String>, _>(i) {
+                    Value::String(text)
+                } else if let Ok(Some(bytes)) = row.try_get::<Option<Vec<u8>>, _>(i) {
                     bytes_to_json_value(bytes)
                 } else {
                     Value::Null
@@ -624,9 +930,9 @@ fn mysql_row_to_json(row: &sqlx::mysql::MySqlRow) -> Result<Value> {
 }
 
 fn bind_sqlite<'q>(
-    q: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
+    q: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
     p: &Value,
-) -> Result<sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>> {
+) -> Result<sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>> {
     Ok(match p {
         Value::Null => q.bind(Option::<String>::None),
         Value::Bool(b) => q.bind(*b),
@@ -679,17 +985,72 @@ async fn query_sqlite_acquired(
     out
 }
 
+async fn query_one_sqlite_acquired_with_metrics(
+    pool: &SqlitePool,
+    metrics: &BoltMetrics,
+    sql: &str,
+    params: &[Value],
+) -> Result<Option<Value>> {
+    let wait_started = Instant::now();
+    let conn = pool.acquire().await?;
+    metrics.add_db_pool_wait_ns(wait_started.elapsed().as_nanos() as u64);
+    let acquire_started = Instant::now();
+    let out = {
+        let mut conn = conn;
+        query_one_sqlite_conn(&mut conn, sql, params).await
+    };
+    let hold_ns = acquire_started.elapsed().as_nanos() as u64;
+    metrics.add_db_connection_hold_ns(hold_ns);
+    if out.is_ok() {
+        metrics.add_db_execute_ns(hold_ns);
+    }
+    out
+}
+
+async fn query_one_sqlite_acquired(
+    pool: &SqlitePool,
+    sql: &str,
+    params: &[Value],
+) -> Result<Option<Value>> {
+    let conn = pool.acquire().await?;
+    let out = {
+        let mut conn = conn;
+        query_one_sqlite_conn(&mut conn, sql, params).await
+    };
+    out
+}
+
+async fn query_one_sqlite_conn(
+    conn: &mut PoolConnection<sqlx::Sqlite>,
+    sql: &str,
+    params: &[Value],
+) -> Result<Option<Value>> {
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
+    for p in params {
+        q = bind_sqlite(q, p)?;
+    }
+    let row = q.fetch_optional(conn.as_mut()).await?;
+    row.as_ref().map(sqlite_row_to_json).transpose()
+}
+
 async fn query_sqlite_conn(
     conn: &mut PoolConnection<sqlx::Sqlite>,
     sql: &str,
     params: &[Value],
 ) -> Result<Vec<Value>> {
-    let mut q = sqlx::query(sql);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
     for p in params {
         q = bind_sqlite(q, p)?;
     }
-    let rows = q.fetch_all(conn.as_mut()).await?;
-    rows.iter().map(sqlite_row_to_json).collect()
+    let mut rows = q.fetch(conn.as_mut());
+    let mut out = Vec::new();
+    while let Some(row) = rows.try_next().await? {
+        if out.len() >= MAX_QUERY_ROWS {
+            bail!("query returned more than {MAX_QUERY_ROWS} rows");
+        }
+        out.push(sqlite_row_to_json(&row)?);
+    }
+    Ok(out)
 }
 
 async fn exec_sqlite_acquired_with_metrics(
@@ -728,7 +1089,7 @@ async fn exec_sqlite_conn(
     sql: &str,
     params: &[Value],
 ) -> Result<u64> {
-    let mut q = sqlx::query(sql);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
     for p in params {
         q = bind_sqlite(q, p)?;
     }
@@ -767,17 +1128,72 @@ async fn query_mysql_acquired(pool: &MySqlPool, sql: &str, params: &[Value]) -> 
     out
 }
 
+async fn query_one_mysql_acquired_with_metrics(
+    pool: &MySqlPool,
+    metrics: &BoltMetrics,
+    sql: &str,
+    params: &[Value],
+) -> Result<Option<Value>> {
+    let wait_started = Instant::now();
+    let conn = pool.acquire().await?;
+    metrics.add_db_pool_wait_ns(wait_started.elapsed().as_nanos() as u64);
+    let acquire_started = Instant::now();
+    let out = {
+        let mut conn = conn;
+        query_one_mysql_conn(&mut conn, sql, params).await
+    };
+    let hold_ns = acquire_started.elapsed().as_nanos() as u64;
+    metrics.add_db_connection_hold_ns(hold_ns);
+    if out.is_ok() {
+        metrics.add_db_execute_ns(hold_ns);
+    }
+    out
+}
+
+async fn query_one_mysql_acquired(
+    pool: &MySqlPool,
+    sql: &str,
+    params: &[Value],
+) -> Result<Option<Value>> {
+    let conn = pool.acquire().await?;
+    let out = {
+        let mut conn = conn;
+        query_one_mysql_conn(&mut conn, sql, params).await
+    };
+    out
+}
+
+async fn query_one_mysql_conn(
+    conn: &mut PoolConnection<sqlx::MySql>,
+    sql: &str,
+    params: &[Value],
+) -> Result<Option<Value>> {
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
+    for p in params {
+        q = bind_mysql(q, p)?;
+    }
+    let row = q.fetch_optional(conn.as_mut()).await?;
+    row.as_ref().map(mysql_row_to_json).transpose()
+}
+
 async fn query_mysql_conn(
     conn: &mut PoolConnection<sqlx::MySql>,
     sql: &str,
     params: &[Value],
 ) -> Result<Vec<Value>> {
-    let mut q = sqlx::query(sql);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
     for p in params {
         q = bind_mysql(q, p)?;
     }
-    let rows = q.fetch_all(conn.as_mut()).await?;
-    rows.iter().map(mysql_row_to_json).collect()
+    let mut rows = q.fetch(conn.as_mut());
+    let mut out = Vec::new();
+    while let Some(row) = rows.try_next().await? {
+        if out.len() >= MAX_QUERY_ROWS {
+            bail!("query returned more than {MAX_QUERY_ROWS} rows");
+        }
+        out.push(mysql_row_to_json(&row)?);
+    }
+    Ok(out)
 }
 
 async fn exec_mysql_acquired_with_metrics(
@@ -816,7 +1232,7 @@ async fn exec_mysql_conn(
     sql: &str,
     params: &[Value],
 ) -> Result<u64> {
-    let mut q = sqlx::query(sql);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
     for p in params {
         q = bind_mysql(q, p)?;
     }
@@ -854,71 +1270,229 @@ fn bytes_to_json_value(bytes: Vec<u8>) -> Value {
     )
 }
 
-fn split_sql_statements(sql: &str) -> Vec<String> {
+fn split_sql_statements(sql: &str, driver: DatabaseDriver) -> Vec<String> {
+    let sql = sql.trim_start_matches('\u{feff}');
+    let mysql = matches!(driver, DatabaseDriver::Mysql);
+    let chars: Vec<char> = sql.chars().collect();
     let mut out = Vec::new();
     let mut current = String::new();
-    let mut chars = sql.chars().peekable();
+    let mut index = 0;
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
+    let mut dollar_tag: Option<Vec<char>> = None;
 
-    while let Some(ch) = chars.next() {
+    while index < chars.len() {
+        let ch = chars[index];
+
+        if let Some(tag) = dollar_tag.clone() {
+            if ch == '$' {
+                let mut end = index + 1;
+                let mut matches_tag = true;
+                for expected in &tag {
+                    if chars.get(end) != Some(expected) {
+                        matches_tag = false;
+                        break;
+                    }
+                    end += 1;
+                }
+                if matches_tag && chars.get(end) == Some(&'$') {
+                    for value in &chars[index..=end] {
+                        current.push(*value);
+                    }
+                    dollar_tag = None;
+                    index = end + 1;
+                    continue;
+                }
+            }
+            current.push(ch);
+            index += 1;
+            continue;
+        }
+
         if in_line_comment {
             current.push(ch);
             if ch == '\n' {
                 in_line_comment = false;
             }
+            index += 1;
             continue;
         }
         if in_block_comment {
             current.push(ch);
-            if ch == '*' && chars.peek() == Some(&'/') {
+            if ch == '*' && chars.get(index + 1) == Some(&'/') {
                 current.push('/');
-                chars.next();
+                index += 2;
                 in_block_comment = false;
+                continue;
             }
+            index += 1;
             continue;
         }
 
         match ch {
-            '\'' if !in_double => {
+            '\'' if !in_double && !in_backtick => {
                 in_single = !in_single;
                 current.push(ch);
+                if in_single && mysql && chars.get(index + 1) == Some(&'\\') {
+                    current.push('\\');
+                    if let Some(next) = chars.get(index + 2) {
+                        current.push(*next);
+                    }
+                    index += 3;
+                    continue;
+                }
             }
-            '"' if !in_single => {
+            '\\' if in_single && mysql => {
+                current.push(ch);
+                if let Some(next) = chars.get(index + 1) {
+                    current.push(*next);
+                    index += 2;
+                    continue;
+                }
+            }
+            '"' if !in_single && !in_backtick => {
                 in_double = !in_double;
                 current.push(ch);
             }
-            '-' if !in_single && !in_double && chars.peek() == Some(&'-') => {
+            '`' if mysql && !in_single && !in_double => {
+                in_backtick = !in_backtick;
                 current.push(ch);
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                }
+            }
+            '#' if mysql && !in_single && !in_double && !in_backtick => {
+                current.push(ch);
                 in_line_comment = true;
             }
-            '/' if !in_single && !in_double && chars.peek() == Some(&'*') => {
-                current.push(ch);
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                }
-                in_block_comment = true;
+            '-' if !in_single
+                && !in_double
+                && !in_backtick
+                && chars.get(index + 1) == Some(&'-') =>
+            {
+                current.push('-');
+                current.push('-');
+                index += 2;
+                in_line_comment = true;
+                continue;
             }
-            ';' if !in_single && !in_double => {
-                let stmt = current.trim();
-                if !stmt.is_empty() {
-                    out.push(stmt.to_string());
+            '/' if !in_single
+                && !in_double
+                && !in_backtick
+                && chars.get(index + 1) == Some(&'*') =>
+            {
+                current.push('/');
+                current.push('*');
+                index += 2;
+                in_block_comment = true;
+                continue;
+            }
+            '$' if !in_single && !in_double && !in_backtick => {
+                if let Some(end) = dollar_tag_end(&chars, index) {
+                    for value in &chars[index..=end] {
+                        current.push(*value);
+                    }
+                    dollar_tag = Some(chars[index + 1..end].to_vec());
+                    index = end + 1;
+                    continue;
+                }
+                current.push(ch);
+            }
+            ';' if !in_single && !in_double && !in_backtick => {
+                let statement = current.trim();
+                if !statement.is_empty() {
+                    out.push(statement.to_string());
                 }
                 current.clear();
             }
             _ => current.push(ch),
         }
+        index += 1;
     }
 
-    let stmt = current.trim();
-    if !stmt.is_empty() {
-        out.push(stmt.to_string());
+    let statement = current.trim();
+    if !statement.is_empty() {
+        out.push(statement.to_string());
     }
 
     out
+}
+
+fn dollar_tag_end(chars: &[char], start: usize) -> Option<usize> {
+    if chars.get(start) != Some(&'$') {
+        return None;
+    }
+    let mut end = start + 1;
+    while let Some(ch) = chars.get(end) {
+        if *ch == '$' {
+            let tag = &chars[start + 1..end];
+            if tag.is_empty() || tag[0].is_ascii_alphabetic() || tag[0] == '_' {
+                return Some(end);
+            }
+            return None;
+        }
+        if !(ch.is_ascii_alphanumeric() || *ch == '_') || end - start > 64 {
+            return None;
+        }
+        end += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{has_transaction_control, requires_no_transaction, split_sql_statements};
+    use bolt_core::DatabaseDriver;
+
+    #[test]
+    fn splitter_ignores_a_utf8_bom() {
+        let statements =
+            split_sql_statements("\u{feff}CREATE TABLE t (id INT);", DatabaseDriver::Postgres);
+        assert_eq!(statements, vec!["CREATE TABLE t (id INT)"]);
+    }
+
+    #[test]
+    fn splitter_keeps_postgres_dollar_quoted_bodies_together() {
+        let sql = "CREATE FUNCTION f() RETURNS void AS $$ BEGIN PERFORM 1; END; $$ LANGUAGE plpgsql;\nSELECT 1;";
+        let statements = split_sql_statements(sql, DatabaseDriver::Postgres);
+        assert_eq!(statements.len(), 2);
+        assert!(statements[0].contains("PERFORM 1; END;"));
+    }
+
+    #[test]
+    fn splitter_handles_mysql_escaped_quotes_and_comments() {
+        let sql = "INSERT INTO t VALUES ('it\\'s; fine'); # comment ;\nSELECT 2;";
+        let statements = split_sql_statements(sql, DatabaseDriver::Mysql);
+        assert_eq!(statements.len(), 2);
+        assert!(statements[0].contains("it\\'s; fine"));
+    }
+
+    #[test]
+    fn transaction_control_is_detected() {
+        assert!(has_transaction_control("BEGIN;"));
+        assert!(has_transaction_control("  START TRANSACTION"));
+        assert!(has_transaction_control("ROLLBACK"));
+        assert!(!has_transaction_control("SELECT 1"));
+        assert!(requires_no_transaction(
+            "CREATE INDEX CONCURRENTLY idx ON t (id)"
+        ));
+        assert!(requires_no_transaction(
+            "-- note\nCREATE INDEX CONCURRENTLY idx ON t (id)"
+        ));
+        assert!(requires_no_transaction("VACUUM"));
+        assert!(!requires_no_transaction("CREATE TABLE t (id INTEGER)"));
+    }
+
+    #[tokio::test]
+    async fn sqlite_blob_expressions_map_to_byte_arrays() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("open sqlite");
+        let row = sqlx::query("SELECT X'0001FF' AS data")
+            .fetch_one(&pool)
+            .await
+            .expect("query blob");
+        let json = super::sqlite_row_to_json(&row).expect("convert row");
+        assert_eq!(json["data"], serde_json::json!([0, 1, 255]));
+    }
 }

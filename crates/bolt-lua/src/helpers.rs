@@ -9,9 +9,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -577,7 +577,8 @@ fn attach_collection_methods(lua: &Lua, tbl: &Table) -> mlua::Result<()> {
 }
 
 fn http_request(lua: &Lua, method: &str, url: &str, options: Option<Table>) -> mlua::Result<Table> {
-    if !is_http_token(method) {
+    let method = method.to_ascii_uppercase();
+    if !is_http_token(&method) {
         return Err(mlua::Error::RuntimeError("invalid HTTP method".into()));
     }
     let (scheme, host, port, path) = parse_http_url(url)?;
@@ -586,6 +587,10 @@ fn http_request(lua: &Lua, method: &str, url: &str, options: Option<Table>) -> m
         .and_then(|tbl| tbl.get::<Option<u64>>("timeout").ok().flatten())
         .map(StdDuration::from_millis)
         .unwrap_or_else(|| StdDuration::from_secs(5));
+    let allow_private = options
+        .as_ref()
+        .and_then(|tbl| tbl.get::<Option<bool>>("allow_private").ok().flatten())
+        .unwrap_or(false);
 
     let mut headers = BTreeMap::<String, String>::new();
     let mut body = Vec::new();
@@ -629,7 +634,12 @@ fn http_request(lua: &Lua, method: &str, url: &str, options: Option<Table>) -> m
         ));
     }
 
-    headers.insert("Host".into(), host.clone());
+    let host_header = if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+    headers.insert("Host".into(), host_header);
     headers.insert("Connection".into(), "close".into());
     if !body.is_empty() {
         headers.insert("Content-Length".into(), body.len().to_string());
@@ -643,34 +653,92 @@ fn http_request(lua: &Lua, method: &str, url: &str, options: Option<Table>) -> m
         request.push_str("\r\n");
     }
     request.push_str("\r\n");
-    let addr = format!("{host}:{port}");
     let response = if scheme == "https" {
-        let stream = connect_tcp(&addr, timeout)?;
+        let stream = connect_tcp(&host, port, timeout, allow_private)?;
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
         let mut stream = tls_stream(&host, stream)?;
         send_http_request(&mut stream, &request, &body)?;
-        read_http_response(&mut stream)?
+        read_http_response(&mut stream, timeout)?
     } else {
-        let mut stream = connect_tcp(&addr, timeout)?;
+        let mut stream = connect_tcp(&host, port, timeout, allow_private)?;
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
         send_http_request(&mut stream, &request, &body)?;
-        read_http_response(&mut stream)?
+        read_http_response(&mut stream, timeout)?
     };
     parse_http_response(lua, &response)
 }
 
-fn connect_tcp(addr: &str, timeout: StdDuration) -> mlua::Result<TcpStream> {
-    let socket = first_socket_addr(addr)?;
-    TcpStream::connect_timeout(&socket, timeout).map_err(mlua::Error::external)
+fn connect_tcp(
+    host: &str,
+    port: u16,
+    timeout: StdDuration,
+    allow_private: bool,
+) -> mlua::Result<TcpStream> {
+    let addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(mlua::Error::external)?
+        .collect();
+    if addrs.is_empty() {
+        return Err(mlua::Error::RuntimeError(
+            "unable to resolve HTTP host".into(),
+        ));
+    }
+    if !allow_private && addrs.iter().any(|addr| is_forbidden_ip(addr.ip())) {
+        return Err(mlua::Error::RuntimeError(
+            "HTTP target resolves to a private or reserved address; pass allow_private = true to permit it"
+                .into(),
+        ));
+    }
+
+    let mut last_error = None;
+    for addr in addrs {
+        if !allow_private && is_forbidden_ip(addr.ip()) {
+            continue;
+        }
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(mlua::Error::external(last_error.unwrap_or_else(|| {
+        std::io::Error::other("no permitted address for HTTP host")
+    })))
 }
 
-fn first_socket_addr(addr: &str) -> mlua::Result<SocketAddr> {
-    let mut addrs = addr.to_socket_addrs().map_err(mlua::Error::external)?;
-    addrs
-        .next()
-        .ok_or_else(|| mlua::Error::RuntimeError("unable to resolve HTTP host".into()))
+fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || octets[0] == 0
+                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+                || (octets[0] == 198 && (18..=19).contains(&octets[1]))
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+                || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+                || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(IpAddr::V4(v4));
+            }
+            let segments = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segments[0] & 0xfe00) == 0xfc00
+                || (segments[0] & 0xffc0) == 0xfe80
+                || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+        }
+    }
 }
 
 fn send_http_request(stream: &mut impl Write, request: &str, body: &[u8]) -> mlua::Result<()> {
@@ -683,16 +751,37 @@ fn send_http_request(stream: &mut impl Write, request: &str, body: &[u8]) -> mlu
     Ok(())
 }
 
-fn read_http_response(stream: &mut impl Read) -> mlua::Result<Vec<u8>> {
+fn read_http_response(stream: &mut impl Read, timeout: StdDuration) -> mlua::Result<Vec<u8>> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| mlua::Error::RuntimeError("HTTP timeout is too large".into()))?;
     let mut response = Vec::new();
-    stream
-        .take((MAX_HTTP_RESPONSE_BYTES + 1) as u64)
-        .read_to_end(&mut response)
-        .map_err(mlua::Error::external)?;
-    if response.len() > MAX_HTTP_RESPONSE_BYTES {
-        return Err(mlua::Error::RuntimeError(
-            "HTTP response body is too large".into(),
-        ));
+    let mut buffer = [0u8; 8192];
+    loop {
+        if Instant::now() >= deadline {
+            return Err(mlua::Error::RuntimeError("HTTP request timed out".into()));
+        }
+        let read = match stream.read(&mut buffer) {
+            Ok(read) => read,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(mlua::Error::RuntimeError("HTTP request timed out".into()));
+            }
+            Err(error) => return Err(mlua::Error::external(error)),
+        };
+        if read == 0 {
+            break;
+        }
+        if response.len() + read > MAX_HTTP_RESPONSE_BYTES {
+            return Err(mlua::Error::RuntimeError(
+                "HTTP response body is too large".into(),
+            ));
+        }
+        response.extend_from_slice(&buffer[..read]);
     }
     Ok(response)
 }
@@ -791,23 +880,30 @@ fn find_paths(
         _ => None,
     };
     let mut out = Vec::new();
-    walk_paths(app_root, &resolved, regex.as_ref(), want_files, &mut out)
+    walk_paths(app_root, &resolved, regex.as_ref(), want_files, 0, &mut out)
         .map_err(mlua::Error::external)?;
     Ok(out)
 }
+
+const MAX_FIND_DEPTH: usize = 64;
 
 fn walk_paths(
     app_root: &Path,
     dir: &Path,
     pattern: Option<&Regex>,
     want_files: bool,
+    depth: usize,
     out: &mut Vec<String>,
 ) -> Result<()> {
-    if !dir.is_dir() {
+    if depth > MAX_FIND_DEPTH || !dir.is_dir() {
         return Ok(());
     }
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         let rel = path
             .strip_prefix(app_root)
@@ -815,11 +911,11 @@ fn walk_paths(
             .to_string_lossy()
             .replace('\\', "/");
         let matched = pattern.map(|re| re.is_match(&rel)).unwrap_or(true);
-        if path.is_dir() {
+        if file_type.is_dir() {
             if !want_files && matched {
                 out.push(rel.clone());
             }
-            walk_paths(app_root, &path, pattern, want_files, out)?;
+            walk_paths(app_root, &path, pattern, want_files, depth + 1, out)?;
         } else if want_files && matched {
             out.push(rel);
         }
@@ -1200,6 +1296,77 @@ mod tests {
         assert_eq!(host, "example.test");
         assert_eq!(port, 443);
         assert_eq!(path, "/");
+    }
+
+    #[test]
+    fn http_get_uses_uppercase_method() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let addr = listener.local_addr().expect("server addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut buffer).expect("read request");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .expect("write response");
+            stream.flush().expect("flush response");
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            String::from_utf8_lossy(&request).to_string()
+        });
+
+        let lua = Lua::new();
+        let options = lua.create_table().expect("options");
+        options.set("allow_private", true).expect("allow private");
+        let url = format!("http://127.0.0.1:{}/probe", addr.port());
+        let response = http_request(&lua, "get", &url, Some(options)).expect("http request");
+        assert_eq!(
+            response.get::<String>("body").expect("body"),
+            "ok".to_string()
+        );
+
+        let request = server.join().expect("join server");
+        assert!(request.starts_with("GET /probe HTTP/1.1"));
+        assert!(request.contains(&format!("Host: 127.0.0.1:{}", addr.port())));
+    }
+
+    #[test]
+    fn http_client_blocks_private_and_reserved_addresses() {
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(
+                is_forbidden_ip(ip.parse().expect("parse ip")),
+                "{ip} should be blocked"
+            );
+        }
+        for ip in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.216.34",
+            "2606:4700:4700::1111",
+        ] {
+            assert!(
+                !is_forbidden_ip(ip.parse().expect("parse ip")),
+                "{ip} should be allowed"
+            );
+        }
     }
 
     #[test]
