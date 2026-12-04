@@ -774,6 +774,113 @@ pre {
   color: #a8e6a3;
 }
 
+/* Performance */
+
+.benchmark-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+  margin-bottom: 22px;
+}
+
+.benchmark-stat {
+  padding: 22px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: linear-gradient(180deg, rgba(18, 30, 50, 0.72), rgba(10, 17, 29, 0.5));
+}
+
+.benchmark-stat span {
+  display: block;
+  margin-bottom: 10px;
+  color: var(--accent-2);
+  font-family: var(--mono);
+  font-size: 0.66rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.benchmark-stat strong {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: clamp(1.7rem, 3vw, 2.2rem);
+  font-weight: 600;
+  letter-spacing: -0.04em;
+}
+
+.benchmark-stat small {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.benchmark-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: rgba(10, 17, 29, 0.55);
+}
+
+.benchmark-table {
+  width: 100%;
+  min-width: 680px;
+  border-collapse: collapse;
+}
+
+.benchmark-table th,
+.benchmark-table td {
+  padding: 13px 18px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  font-size: 0.86rem;
+}
+
+.benchmark-table th {
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 0.66rem;
+  font-weight: 500;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.benchmark-table td {
+  color: var(--muted);
+}
+
+.benchmark-table td:first-child {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.benchmark-table td code {
+  color: var(--accent-2);
+  font-size: 0.8rem;
+}
+
+.benchmark-table .num {
+  text-align: right;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.benchmark-table tbody tr:hover {
+  background: rgba(101, 214, 255, 0.04);
+}
+
+.benchmark-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.benchmark-note {
+  margin: 14px 0 0;
+  color: var(--faint);
+  font-size: 0.78rem;
+  line-height: 1.65;
+}
+
 /* Install */
 
 .install-card {
@@ -1066,7 +1173,8 @@ pre {
 /* Responsive */
 
 @media (max-width: 1040px) {
-  .feature-grid {
+  .feature-grid,
+  .benchmark-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
@@ -1136,6 +1244,7 @@ pre {
   }
 
   .feature-grid,
+  .benchmark-grid,
   .layer-grid,
   .platform-grid,
   .docs-grid {

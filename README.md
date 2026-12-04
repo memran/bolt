@@ -33,6 +33,26 @@ Business logic can change without rebuilding the Rust server. Lua 5.4 is embedde
 - **App plumbing** — validation, structured logging, in-process job queues, and scheduled tasks.
 - **CLI and profiles** — scaffold, run, dev reload, route inspection, migrations, and custom commands with `bolt.toml`, `bolt.dev.toml`, and `bolt.bench.toml`.
 
+## Performance
+
+Bolt's hello-world benchmark suite, measured from a release build on a 12-thread desktop:
+
+| Endpoint | Path | Requests/sec | Avg | P99 |
+|----------|------|-------------:|----:|----:|
+| Rust only | `/api/ping` | **81,708** | 0.6 ms | 1.6 ms |
+| Lua handler | `/api/ping-lua` | **37,178** | 1.3 ms | 7.3 ms |
+| Lua + view | `/` | **26,555** | 1.9 ms | 11.1 ms |
+| Rust + SQLite | `/db-rust` | **52,815** | 0.9 ms | 3.7 ms |
+| Lua + SQLite | `/db-lua` | **26,576** | 1.9 ms | 17.0 ms |
+| Lua + Tera | `/bench/template` | **29,682** | 1.7 ms | 11.3 ms |
+| Lua + cache | `/bench/cache` | **35,863** | 1.4 ms | 7.9 ms |
+| Lua + file I/O | `/bench/file` | **1,556** | 0.6 ms | 1.9 ms |
+| Static asset | `/assets/css/app.css` | **11,717** | 4.3 ms | 8.1 ms |
+
+Method: `hey` over loopback, 5-second runs, 3 runs per endpoint, medians reported, 50 concurrent connections. The file route used one connection because every request shares one path.
+
+Environment: Windows 11, Intel i5-12500 (6 cores / 12 threads), 12 workers and 12 Lua VMs, SQLite, in-memory cache, logging off, sessions skipped in benchmark mode. The load generator and server shared the same CPU, so these are single-machine, loopback numbers rather than network capacity claims. Static asset throughput reflects Windows filesystem overhead; serve static files through a CDN or reverse proxy in production.
+
 ## Install
 
 Prebuilt binaries for Linux, macOS, and Windows are published on every `v*` tag. No Rust toolchain or system Lua is required.
