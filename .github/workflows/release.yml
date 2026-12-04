@@ -70,7 +70,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
-          path: dist/*
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
           if-no-files-found: error
 
   release:
@@ -88,17 +90,29 @@ jobs:
 
       - name: Generate checksums
         working-directory: dist
-        run: sha256sum -- * > SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=( *.tar.gz *.zip )
+          [ "${#assets[@]}" -gt 0 ] || { echo "no release archives found" >&2; exit 1; }
+          sha256sum -- "${assets[@]}" > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Create or update release
+        working-directory: dist
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          assets=( *.tar.gz *.zip )
+          [ "${#assets[@]}" -gt 0 ] || { echo "no release archives found" >&2; exit 1; }
           tag="${GITHUB_REF_NAME}"
           repo="${GITHUB_REPOSITORY}"
           if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
-            gh release upload "$tag" dist/* --clobber --repo "$repo"
+            gh release upload "$tag" "${assets[@]}" SHA256SUMS --clobber --repo "$repo"
           else
-            gh release create "$tag" dist/* --title "Bolt $tag" --generate-notes --repo "$repo"
+            gh release create "$tag" "${assets[@]}" SHA256SUMS --title "Bolt $tag" --generate-notes --repo "$repo"
           fi
