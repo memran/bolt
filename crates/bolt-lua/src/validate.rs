@@ -23,13 +23,20 @@ pub fn validate_object(input: &Value, rules: &Value) -> ValidationResult {
     };
     let Some(rule_map) = rules.as_object() else {
         return ValidationResult {
-            ok: true,
-            errors: Value::Object(Map::new()),
+            ok: false,
+            errors: Value::Object(Map::from_iter([(
+                "_base".into(),
+                Value::String("validation rules must be an object".into()),
+            )])),
         };
     };
 
     for (field, rule_str) in rule_map {
         let Some(rule_str) = rule_str.as_str() else {
+            errors.insert(
+                field.clone(),
+                Value::String("validation rule must be a string".into()),
+            );
             continue;
         };
         let val = obj.get(field);
@@ -47,6 +54,15 @@ pub fn validate_object(input: &Value, rules: &Value) -> ValidationResult {
 fn apply_rules(field: &str, val: Option<&Value>, rule_str: &str) -> Result<(), String> {
     let rules: Vec<&str> = rule_str.split('|').map(str::trim).collect();
     for r in rules {
+        if r.is_empty()
+            || !(r == "required"
+                || r == "string"
+                || r == "email"
+                || r.starts_with("min:")
+                || r.starts_with("max:"))
+        {
+            return Err(format!("unknown validation rule {r:?}"));
+        }
         if r == "required" {
             if val.is_none() || val == Some(&Value::Null) || val == Some(&Value::String("".into()))
             {
@@ -90,5 +106,18 @@ fn as_string_len(v: &Value) -> Result<usize, String> {
         Value::String(s) => Ok(s.chars().count()),
         Value::Number(n) => Ok(n.to_string().len()),
         _ => Err("invalid type".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_object;
+    use serde_json::json;
+
+    #[test]
+    fn invalid_rules_and_unknown_rules_fail_closed() {
+        assert!(!validate_object(&json!({}), &json!(null)).ok);
+        assert!(!validate_object(&json!({"name": "Ada"}), &json!({"name": "required|bogus"})).ok);
+        assert!(validate_object(&json!({"name": "Ada"}), &json!({"name": "required|string"})).ok);
     }
 }

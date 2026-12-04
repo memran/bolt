@@ -352,21 +352,48 @@ impl DbTransaction {
 
     async fn finish(&self, stmt: &str) -> Result<()> {
         let mut guard = self.inner.lock().await;
-        let conn = guard
+        let mut conn = guard
             .take()
             .ok_or_else(|| anyhow::anyhow!("transaction already closed"))?;
-        match conn {
-            DbTransactionInner::Postgres(mut conn) => {
-                sqlx::query(stmt).execute(conn.as_mut()).await?;
+        let result = match &mut conn {
+            DbTransactionInner::Postgres(conn) => {
+                sqlx::query(stmt).execute(conn.as_mut()).await.map(|_| ())
             }
-            DbTransactionInner::Sqlite(mut conn) => {
-                sqlx::query(stmt).execute(conn.as_mut()).await?;
+            DbTransactionInner::Sqlite(conn) => {
+                sqlx::query(stmt).execute(conn.as_mut()).await.map(|_| ())
             }
-            DbTransactionInner::Mysql(mut conn) => {
-                sqlx::query(stmt).execute(conn.as_mut()).await?;
+            DbTransactionInner::Mysql(conn) => {
+                sqlx::query(stmt).execute(conn.as_mut()).await.map(|_| ())
+            }
+        };
+        if result.is_err() {
+            // Never return a connection with an unknown transaction state to the pool.
+            close_on_drop(&mut conn);
+        }
+        result?;
+        Ok(())
+    }
+}
+
+fn close_on_drop(conn: &mut DbTransactionInner) {
+    match conn {
+        DbTransactionInner::Postgres(conn) => conn.close_on_drop(),
+        DbTransactionInner::Sqlite(conn) => conn.close_on_drop(),
+        DbTransactionInner::Mysql(conn) => conn.close_on_drop(),
+    }
+}
+
+impl Drop for DbTransaction {
+    fn drop(&mut self) {
+        let guard = self.inner.try_lock().ok();
+        if let Some(mut guard) = guard {
+            if let Some(mut conn) = guard.take() {
+                // A raw BEGIN cannot be rolled back synchronously here. Closing the
+                // connection makes the database roll it back on disconnect and keeps
+                // the open transaction from leaking into a later request.
+                close_on_drop(&mut conn);
             }
         }
-        Ok(())
     }
 }
 

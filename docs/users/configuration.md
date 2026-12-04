@@ -82,7 +82,7 @@ dir = "public"
 | `lua.vm_per_worker` | Prefer one Lua VM lane per worker | `true` |
 | `lua.preload` | Preload Lua app/modules at boot | `true` |
 | `lua.hot_reload` | Enable dev file watching/restart | `false` |
-| `lua.max_execution_ms` | Soft execution budget for Lua handlers | `50` |
+| `lua.max_execution_ms` | Maximum wall-clock time for a Lua job before it is interrupted; `0` disables the limit | `50` |
 | `lua.request_dump` | Emit request dumps in debug mode | `false` |
 | `lua.pretty_stack` | Render pretty dev stack pages | `true` |
 | `session.driver` | Session backend (`memory`, `sqlite`) | `memory` in dev, `sqlite` otherwise |

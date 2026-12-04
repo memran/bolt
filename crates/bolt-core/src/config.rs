@@ -163,7 +163,7 @@ fn default_session_lifetime_minutes() -> u64 {
 }
 
 fn default_session_secure() -> bool {
-    false
+    true
 }
 
 fn default_session_http_only() -> bool {

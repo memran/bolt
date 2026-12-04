@@ -46,7 +46,7 @@ local v = req:validate({
 })
 ```
 
-Equivalent to `validate(req:json(), rules)` but handles empty or invalid JSON body gracefully.
+Equivalent to `validate(req:json(), rules)`, except an empty or invalid JSON body returns `ok = false` with a `_base` error rather than silently validating an empty object.
 
 ## Supported Rules
 
@@ -58,7 +58,7 @@ Equivalent to `validate(req:json(), rules)` but handles empty or invalid JSON bo
 | `min:N` | String must be at least N characters |
 | `max:N` | String must be at most N characters |
 
-Rules are separated by the pipe (`|`) character. Multiple rules are applied left to right.
+Rules are separated by the pipe (`|`) character. Multiple rules are applied left to right. Unknown or malformed rules fail validation rather than being ignored.
 
 ```lua
 validate(req:json(), {

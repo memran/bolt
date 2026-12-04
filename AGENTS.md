@@ -27,7 +27,7 @@ Bolt is a Rust workspace that serves Lua business apps. Rust owns HTTP, views, d
 - `.env` is loaded at server boot; Lua reads values with `Env:get("KEY")` or `env:get("KEY")`.
 - Unknown TOML keys only warn. When adding config fields, update `warn_unknown_config_keys` in `crates/bolt-core/src/config.rs` and the TOML strings written by `bolt new`.
 - Config defaults are `views.path = "app/views"` and `static.dir = "app/public"`; scaffolded apps override these to `resources/views` and `public`.
-- Some options are parsed but not enforced: `lua.preload` and `lua.max_execution_ms`. Session drivers `postgres`/`redis` and an unavailable Redis cache fall back to in-memory stores with a warning.
+- `lua.max_execution_ms` is enforced with a Lua instruction hook; `lua.preload` is still parsed but not enforced. Session drivers `postgres`/`redis` and an unavailable Redis cache fall back to in-memory stores with a warning.
 - `bolt migrate` executes every `migrations/*.sql` sorted by filename, or `schema.sql` when no SQL migrations exist. There is no applied-migration tracking; do not re-run blindly.
 - `bolt dev` restarts the child process on changes; it does not hot-swap Lua or templates. `ViewEngine::reload` exists, but the watcher does not call it.
 

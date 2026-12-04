@@ -105,7 +105,7 @@ return status(404):view("errors/404.html", {
 
 ## Download Responses
 
-`Response:download(path)` serves a file from the storage directory as a download:
+`Response:download(path)` serves a file from the `storage/` or `public/` directory as a download. Paths outside those roots, including absolute paths and `..`, are rejected. Files are capped at 64 MiB.
 
 ```lua
 Route:get("/download/:file", function(req)

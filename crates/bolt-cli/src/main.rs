@@ -128,15 +128,37 @@ async fn start_daemon() -> Result<()> {
     daemon::start(&root, &exe).await
 }
 
+fn validate_project_name(name: &str) -> Result<()> {
+    let path = Path::new(name);
+    if name.is_empty()
+        || matches!(name, "." | "..")
+        || path.components().count() != 1
+        || !name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+    {
+        anyhow::bail!("invalid project name {name:?}; use letters, numbers, '.', '_' or '-'");
+    }
+    Ok(())
+}
+
 fn cmd_new(name: &str) -> Result<()> {
+    validate_project_name(name)?;
     let cwd = std::env::current_dir()?;
     let root = cwd.join(name);
+    if root.exists() && fs::read_dir(&root)?.next().is_some() {
+        anyhow::bail!(
+            "target directory is not empty: {}; choose another name",
+            root.display()
+        );
+    }
     scaffold_new_project(&root, name)?;
     println!("Created Bolt app at {}", root.display());
     Ok(())
 }
 
 fn scaffold_new_project(root: &Path, name: &str) -> Result<()> {
+    validate_project_name(name)?;
     fs::create_dir_all(root.join("app/controllers"))?;
     fs::create_dir_all(root.join("app/services"))?;
     fs::create_dir_all(root.join("app/repositories"))?;
@@ -468,6 +490,10 @@ return HomeController
 
     fs::write(root.join("app/commands/.gitkeep"), "")?;
     fs::write(root.join("migrations/.gitkeep"), "")?;
+    fs::write(
+        root.join(".gitignore"),
+        "/.env\n/storage/*\n!/storage/.gitkeep\n!/storage/logs\n!/storage/logs/.gitkeep\n!/storage/cache\n!/storage/cache/.gitkeep\n/public/uploads/\n",
+    )?;
     Ok(())
 }
 
@@ -488,6 +514,8 @@ async fn cmd_dev() -> Result<()> {
         tracing::info!("starting Bolt dev server…");
         let mut child = tokio::process::Command::new(&exe)
             .arg("run")
+            .arg("--profile")
+            .arg("dev")
             .current_dir(&root)
             .env("BOLT_PROFILE", "dev")
             .kill_on_drop(true)
@@ -608,6 +636,7 @@ async fn cmd_migrate() -> Result<()> {
 }
 
 async fn cmd_custom(name: &str) -> Result<()> {
+    validate_project_name(name)?;
     let root = project_root()?;
     let rt = load_runtime(&root).await?;
     let name = name.to_string();
@@ -670,6 +699,7 @@ async fn load_runtime(root: &Path) -> Result<LuaRuntimePool> {
         db,
         metrics,
         cache,
+        cfg.lua.max_execution_ms,
     )?;
     pool.bootstrap(&root.join("app").join("app.lua")).await?;
     Ok(pool)
@@ -716,6 +746,7 @@ mod tests {
         assert!(root.join("public/.gitkeep").is_file());
         assert!(root.join("public/css/app.css").is_file());
         assert!(root.join(".env.example").is_file());
+        assert!(root.join(".gitignore").is_file());
         assert!(!root.join("Cargo.toml").exists());
         assert!(!root.join("src").exists());
     }

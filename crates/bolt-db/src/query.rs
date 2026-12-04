@@ -32,14 +32,11 @@ pub fn query_cache_set(key: String, ttl_secs: u64, value: Value) {
     if ttl_secs == 0 {
         return;
     }
+    let Some(expires_at) = Instant::now().checked_add(Duration::from_secs(ttl_secs)) else {
+        return;
+    };
     if let Ok(mut guard) = QUERY_CACHE.write() {
-        guard.insert(
-            key,
-            CachedQuery {
-                expires_at: Instant::now() + Duration::from_secs(ttl_secs),
-                value,
-            },
-        );
+        guard.insert(key, CachedQuery { expires_at, value });
     }
 }
 

@@ -2,7 +2,7 @@
 
 Implemented commands:
 
-- `bolt new <name>` - scaffold a pure Bolt app directory with `bolt.toml`, `bolt.dev.toml`, `bolt.bench.toml`, `app/`, `routes/`, `config/`, `resources/`, `storage/`, and `public/`
+- `bolt new <name>` - scaffold a pure Bolt app directory with `bolt.toml`, `bolt.dev.toml`, `bolt.bench.toml`, `app/`, `routes/`, `config/`, `resources/`, `storage/`, and `public/`; refuses an existing non-empty directory
 - `bolt run` - start the server using the selected profile config
 - `bolt run --daemon` - start the server in the background and write a pid file under `storage/`
 - `bolt start` - start the daemonized server

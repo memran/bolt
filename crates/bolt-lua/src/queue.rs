@@ -3,9 +3,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
+const QUEUE_CAPACITY: usize = 1024;
+
 #[derive(Clone)]
 pub struct JobQueue {
-    inner: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>>,
+    inner: Arc<Mutex<HashMap<String, mpsc::Sender<Value>>>>,
 }
 
 impl Default for JobQueue {
@@ -24,22 +26,31 @@ impl JobQueue {
             .map_err(|e| anyhow::anyhow!("queue lock poisoned: {e}"))?
             .get(name)
             .cloned();
-        if let Some(tx) = tx {
-            tx.send(job)
-                .map_err(|_| anyhow::anyhow!("queue consumer closed"))?;
-        } else {
-            tracing::warn!(queue = %name, "push to queue with no active consumer; job dropped");
-        }
-        Ok(())
+        let Some(tx) = tx else {
+            anyhow::bail!("queue {name} has no active consumer");
+        };
+        tx.try_send(job).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => {
+                anyhow::anyhow!("queue {name} is full (capacity {QUEUE_CAPACITY})")
+            }
+            mpsc::error::TrySendError::Closed(_) => {
+                anyhow::anyhow!("queue {name} consumer closed")
+            }
+        })
     }
 
     /// Spawn a consumer task; replaces any previous consumer for this queue name.
-    pub fn consume(
+    pub fn consume<F, Fut>(
         &self,
         name: &str,
-        mut worker: impl FnMut(Value) + Send + 'static,
-    ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+        runtime: &tokio::runtime::Handle,
+        mut worker: F,
+    ) -> anyhow::Result<tokio::task::JoinHandle<()>>
+    where
+        F: FnMut(Value) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (tx, mut rx) = mpsc::channel::<Value>(QUEUE_CAPACITY);
         {
             let mut g = self
                 .inner
@@ -48,9 +59,9 @@ impl JobQueue {
             g.insert(name.to_string(), tx);
         }
         let qname = name.to_string();
-        let h = tokio::spawn(async move {
+        let h = runtime.spawn(async move {
             while let Some(job) = rx.recv().await {
-                worker(job);
+                worker(job).await;
                 tracing::debug!(queue = %qname, "job processed");
             }
         });

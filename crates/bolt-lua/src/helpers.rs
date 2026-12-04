@@ -16,6 +16,9 @@ use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
 
+const MAX_HTTP_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
 pub fn register_helpers(lua: &Lua, app_root: &Path) -> Result<()> {
     register_arr(lua)?;
     register_str(lua)?;
@@ -574,6 +577,9 @@ fn attach_collection_methods(lua: &Lua, tbl: &Table) -> mlua::Result<()> {
 }
 
 fn http_request(lua: &Lua, method: &str, url: &str, options: Option<Table>) -> mlua::Result<Table> {
+    if !is_http_token(method) {
+        return Err(mlua::Error::RuntimeError("invalid HTTP method".into()));
+    }
     let (scheme, host, port, path) = parse_http_url(url)?;
     let timeout = options
         .as_ref()
@@ -588,7 +594,22 @@ fn http_request(lua: &Lua, method: &str, url: &str, options: Option<Table>) -> m
         if let Ok(header_tbl) = tbl.get::<Table>("headers") {
             for pair in header_tbl.pairs::<String, Value>() {
                 let (key, value) = pair?;
-                headers.insert(key, lua_value_to_string(value)?);
+                let value = lua_value_to_string(value)?;
+                let lower = key.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "host" | "content-length" | "transfer-encoding" | "connection"
+                ) {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "HTTP header {key} is managed by Bolt"
+                    )));
+                }
+                if !is_http_token(&key) || !is_valid_header_value(&value) {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "invalid HTTP header {key}"
+                    )));
+                }
+                headers.insert(key, value);
             }
         }
         if let Ok(json_val) = tbl.get::<Value>("json") {
@@ -602,14 +623,16 @@ fn http_request(lua: &Lua, method: &str, url: &str, options: Option<Table>) -> m
         }
     }
 
-    headers.entry("Host".into()).or_insert_with(|| host.clone());
-    headers
-        .entry("Connection".into())
-        .or_insert_with(|| "close".into());
+    if body.len() > MAX_HTTP_REQUEST_BYTES {
+        return Err(mlua::Error::RuntimeError(
+            "HTTP request body is too large".into(),
+        ));
+    }
+
+    headers.insert("Host".into(), host.clone());
+    headers.insert("Connection".into(), "close".into());
     if !body.is_empty() {
-        headers
-            .entry("Content-Length".into())
-            .or_insert_with(|| body.len().to_string());
+        headers.insert("Content-Length".into(), body.len().to_string());
     }
 
     let mut request = format!("{method} {path} HTTP/1.1\r\n");
@@ -663,8 +686,14 @@ fn send_http_request(stream: &mut impl Write, request: &str, body: &[u8]) -> mlu
 fn read_http_response(stream: &mut impl Read) -> mlua::Result<Vec<u8>> {
     let mut response = Vec::new();
     stream
+        .take((MAX_HTTP_RESPONSE_BYTES + 1) as u64)
         .read_to_end(&mut response)
         .map_err(mlua::Error::external)?;
+    if response.len() > MAX_HTTP_RESPONSE_BYTES {
+        return Err(mlua::Error::RuntimeError(
+            "HTTP response body is too large".into(),
+        ));
+    }
     Ok(response)
 }
 
@@ -700,6 +729,14 @@ fn parse_http_response(lua: &Lua, response: &[u8]) -> mlua::Result<Table> {
 }
 
 fn parse_http_url(url: &str) -> mlua::Result<(String, String, u16, String)> {
+    if url
+        .bytes()
+        .any(|byte| byte == 0 || byte == b'\r' || byte == b'\n')
+    {
+        return Err(mlua::Error::RuntimeError(
+            "HTTP URL contains control characters".into(),
+        ));
+    }
     let (scheme, rest) = if let Some(rest) = url.trim().strip_prefix("https://") {
         ("https".to_string(), rest)
     } else if let Some(rest) = url.trim().strip_prefix("http://") {
@@ -831,6 +868,36 @@ fn flatten_values(table: &Table, out: &mut Vec<Value>) -> mlua::Result<()> {
         }
     }
     Ok(())
+}
+
+fn is_http_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn is_valid_header_value(value: &str) -> bool {
+    !value
+        .bytes()
+        .any(|byte| byte == 0 || byte == b'\r' || byte == b'\n')
 }
 
 fn lua_value_to_string(value: Value) -> mlua::Result<String> {
@@ -1133,5 +1200,15 @@ mod tests {
         assert_eq!(host, "example.test");
         assert_eq!(port, 443);
         assert_eq!(path, "/");
+    }
+
+    #[test]
+    fn http_helpers_reject_header_and_request_injection() {
+        assert!(is_http_token("GET"));
+        assert!(is_http_token("M-SEARCH"));
+        assert!(!is_http_token("GET / HTTP/1.1"));
+        assert!(is_valid_header_value("application/json"));
+        assert!(!is_valid_header_value("value\r\nX-Injected: yes"));
+        assert!(parse_http_url("https://example.test/\r\nX-Injected: yes").is_err());
     }
 }

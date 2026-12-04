@@ -181,10 +181,35 @@ impl RouteRegistry {
         let m = router.at(path).ok()?;
         let mut params = std::collections::HashMap::new();
         for (k, v) in m.params.iter() {
-            params.insert(k.to_string(), v.to_string());
+            params.insert(k.to_string(), percent_decode(v));
         }
         Some((*m.value, params))
     }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' if index + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
+                if let Some(byte) = hex.and_then(|value| u8::from_str_radix(value, 16).ok()) {
+                    out.push(byte);
+                    index += 3;
+                } else {
+                    out.push(bytes[index]);
+                    index += 1;
+                }
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
@@ -217,5 +242,23 @@ mod tests {
         assert_eq!(routes[0].source, "controllers.user.show");
         assert_eq!(routes[0].name.as_deref(), Some("users.show"));
         assert_eq!(routes[0].middleware_count, 2);
+    }
+
+    #[test]
+    fn route_params_are_percent_decoded() {
+        let registry = RouteRegistry::new();
+        registry
+            .register(
+                RouteMethod::Get,
+                "/users/{name}".to_string(),
+                1,
+                "users.show".to_string(),
+            )
+            .expect("register route");
+
+        let (_, params) = registry
+            .match_route(RouteMethod::Get, "/users/Ada%20Lovelace")
+            .expect("match route");
+        assert_eq!(params.get("name").map(String::as_str), Some("Ada Lovelace"));
     }
 }

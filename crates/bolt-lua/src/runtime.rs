@@ -18,10 +18,10 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex, OnceLock, RwLock,
 };
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tera::{
     Filter as TeraFilter, Function as TeraFunction, Result as TeraResult, Value as TeraValue,
 };
@@ -181,17 +181,18 @@ impl CacheStore {
         match self {
             Self::Memory(entries, _, metrics) => {
                 let started = Instant::now();
+                let expires_at = match ttl {
+                    Some(seconds) => Some(
+                        Instant::now()
+                            .checked_add(Duration::from_secs(seconds))
+                            .ok_or_else(|| anyhow::anyhow!("cache TTL is too large"))?,
+                    ),
+                    None => None,
+                };
                 let mut guard = entries
                     .write()
                     .map_err(|e| anyhow::anyhow!("cache lock poisoned: {e}"))?;
-                guard.insert(
-                    key.to_string(),
-                    CacheEntry {
-                        value,
-                        expires_at: ttl
-                            .map(|seconds| Instant::now() + Duration::from_secs(seconds)),
-                    },
-                );
+                guard.insert(key.to_string(), CacheEntry { value, expires_at });
                 metrics.add_cache_ns(started.elapsed().as_nanos() as u64);
                 Ok(())
             }
@@ -714,6 +715,10 @@ pub struct LuaRuntime {
     queue: JobQueue,
     cache: Arc<CacheStore>,
     bg_tasks: BackgroundTasks,
+    runtime_handle: Option<tokio::runtime::Handle>,
+    background_tasks_enabled: bool,
+    max_execution_ms: u64,
+    deadline_ms: Arc<AtomicU64>,
 }
 
 impl LuaRuntime {
@@ -731,9 +736,14 @@ impl LuaRuntime {
             db,
             metrics.clone(),
             Arc::new(CacheStore::memory(3600, metrics)),
+            tokio::runtime::Handle::try_current().ok(),
+            JobQueue::default(),
+            true,
+            50,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_metrics(
         app_root: PathBuf,
         routes: RouteRegistry,
@@ -741,11 +751,30 @@ impl LuaRuntime {
         db: Option<Arc<DbPool>>,
         metrics: Arc<BoltMetrics>,
         cache: Arc<CacheStore>,
+        runtime_handle: Option<tokio::runtime::Handle>,
+        queue: JobQueue,
+        background_tasks_enabled: bool,
+        max_execution_ms: u64,
     ) -> Result<Self> {
         let lua = Lua::new();
         let _ = lua.set_memory_limit(256 * 1024 * 1024);
+        let deadline_ms = Arc::new(AtomicU64::new(0));
+        if max_execution_ms > 0 {
+            let hook_deadline = deadline_ms.clone();
+            lua.set_hook(
+                mlua::HookTriggers::new().every_nth_instruction(10_000),
+                move |_, _| {
+                    let deadline = hook_deadline.load(Ordering::Relaxed);
+                    if deadline != 0 && now_millis() >= deadline {
+                        return Err(mlua::Error::RuntimeError(
+                            "Lua execution exceeded max_execution_ms".into(),
+                        ));
+                    }
+                    Ok(mlua::VmState::Continue)
+                },
+            )?;
+        }
         let lua = Arc::new(LuaState::new(lua));
-        let queue = JobQueue::default();
         let bg_tasks: BackgroundTasks = Arc::new(Mutex::new(Vec::new()));
         let serve_port_override = Arc::new(Mutex::new(None));
         let dispatch = Arc::new(OnceLock::new());
@@ -770,9 +799,26 @@ impl LuaRuntime {
             queue,
             cache,
             bg_tasks: bg_tasks.clone(),
+            runtime_handle,
+            background_tasks_enabled,
+            max_execution_ms,
+            deadline_ms,
         };
         rt.register_globals()?;
         Ok(rt)
+    }
+
+    fn begin_execution(&self) {
+        if self.max_execution_ms == 0 {
+            self.deadline_ms.store(0, Ordering::Relaxed);
+            return;
+        }
+        let deadline = now_millis().saturating_add(self.max_execution_ms);
+        self.deadline_ms.store(deadline, Ordering::Relaxed);
+    }
+
+    fn end_execution(&self) {
+        self.deadline_ms.store(0, Ordering::Relaxed);
     }
 
     pub fn read_serve_port(&self) -> Option<u16> {
@@ -1598,12 +1644,27 @@ impl LuaRuntime {
         )?;
         auth_tbl.set(
             "check",
-            lua.create_function(|lua, (_auth,): (Table,)| Ok(auth_user_id(lua)?.is_some()))?,
+            lua.create_function(|lua, (_auth,): (Table,)| {
+                let Some(user_id) = auth_user_id(lua)? else {
+                    return Ok(false);
+                };
+                let Some(lookup) = auth_lookup(lua)? else {
+                    return Ok(true);
+                };
+                let result: Value = lookup.call(user_id)?;
+                Ok(!matches!(result, Value::Nil))
+            })?,
         )?;
         auth_tbl.set(
             "login",
             lua.create_function(|lua, (_auth, user): (Table, Value)| {
+                let session = session_state(lua)?;
+                let rotate = auth_user_id(lua)?.is_none();
                 let data = session_data_table(lua)?;
+                if rotate {
+                    // Rotate anonymous/pre-auth sessions to prevent session fixation.
+                    session.set("id", uuid::Uuid::new_v4().simple().to_string())?;
+                }
                 let auth = lua.create_table()?;
                 let user_id = to_user_id(lua, user)?;
                 auth.set(AUTH_USER_ID_FIELD, user_id)?;
@@ -1804,7 +1865,15 @@ impl LuaRuntime {
         let queue = self.queue.clone();
         let bg = self.bg_tasks.clone();
         let dispatch = self.dispatch.clone();
+        let runtime_handle = self.runtime_handle.clone();
+        let background_tasks_enabled = self.background_tasks_enabled;
         let consume = lua.create_function(move |lua, (name, func): (String, Function)| {
+            if !background_tasks_enabled {
+                return Ok(());
+            }
+            let runtime_handle = runtime_handle.clone().ok_or_else(|| {
+                mlua::Error::RuntimeError("queue consumers require a running Tokio runtime".into())
+            })?;
             let bolt: Table = lua.globals().get("_bolt")?;
             let qh: Table = bolt.get("queue_handlers")?;
             qh.set(name.as_str(), func)?;
@@ -1812,30 +1881,34 @@ impl LuaRuntime {
             let qname = name.clone();
             let queue_metrics = metrics.clone();
             let handle = queue
-                .consume(&name, move |job| {
-                    let Some(sender) = dispatch.get().cloned() else {
-                        tracing::error!(target = "bolt.lua", "queue dispatch unavailable");
-                        return;
-                    };
+                .consume(&name, &runtime_handle, move |job| {
+                    let dispatch = dispatch.clone();
                     let qname = qname.clone();
-                    let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
-                    let work = LuaJob {
-                        func: Some(move |lua: &Lua| {
-                            let bolt: Table = lua.globals().get("_bolt")?;
-                            let qh: Table = bolt.get("queue_handlers")?;
-                            let f: Function = qh.get(qname.as_str())?;
-                            let v = lua.to_value(&job)?;
-                            f.call::<()>(v)?;
-                            Ok(())
-                        }),
-                        reply: reply_tx,
-                    };
-                    let dispatch_started = Instant::now();
-                    if let Err(e) = sender.blocking_send(WorkerCommand::Run(Box::new(work))) {
-                        tracing::error!(target = "bolt.lua", "queue dispatch send: {e}");
+                    let queue_metrics = queue_metrics.clone();
+                    async move {
+                        let Some(sender) = dispatch.get().cloned() else {
+                            tracing::error!(target = "bolt.lua", "queue dispatch unavailable");
+                            return;
+                        };
+                        let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+                        let work = LuaJob {
+                            func: Some(move |lua: &Lua| {
+                                let bolt: Table = lua.globals().get("_bolt")?;
+                                let qh: Table = bolt.get("queue_handlers")?;
+                                let f: Function = qh.get(qname.as_str())?;
+                                let v = lua.to_value(&job)?;
+                                f.call::<()>(v)?;
+                                Ok(())
+                            }),
+                            reply: reply_tx,
+                        };
+                        let dispatch_started = Instant::now();
+                        if let Err(e) = sender.send(WorkerCommand::Run(Box::new(work))).await {
+                            tracing::error!(target = "bolt.lua", "queue dispatch send: {e}");
+                        }
+                        queue_metrics
+                            .add_queue_dispatch_ns(dispatch_started.elapsed().as_nanos() as u64);
                     }
-                    queue_metrics
-                        .add_queue_dispatch_ns(dispatch_started.elapsed().as_nanos() as u64);
                 })
                 .map_err(mlua::Error::external)?;
             if let Ok(mut g) = bg.lock() {
@@ -1940,11 +2013,19 @@ impl LuaRuntime {
     fn register_every(&self) -> Result<()> {
         let bg = self.bg_tasks.clone();
         let dispatch = self.dispatch.clone();
+        let runtime_handle = self.runtime_handle.clone();
+        let background_tasks_enabled = self.background_tasks_enabled;
         let lua = self
             .lua
             .lock()
             .map_err(|e| anyhow::anyhow!("lua access: {e}"))?;
         let every = lua.create_function(move |lua, (spec, func): (String, Function)| {
+            if !background_tasks_enabled {
+                return Ok(());
+            }
+            let runtime_handle = runtime_handle.clone().ok_or_else(|| {
+                mlua::Error::RuntimeError("every() requires a running Tokio runtime".into())
+            })?;
             let dur = parse_duration(&spec)
                 .map_err(|e| mlua::Error::RuntimeError(format!("every(): {e}")))?;
             let bolt: Table = lua.globals().get("_bolt")?;
@@ -1952,8 +2033,9 @@ impl LuaRuntime {
             let seq: u32 = (eh.raw_len() + 1) as u32;
             eh.set(seq, func)?;
             let dispatch = dispatch.clone();
-            let handle = tokio::spawn(async move {
+            let handle = runtime_handle.spawn(async move {
                 let mut tick = tokio::time::interval(dur);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
                     let Some(sender) = dispatch.get().cloned() else {
@@ -1986,6 +2068,12 @@ impl LuaRuntime {
         })?;
         lua.globals().set("every", every)?;
         Ok(())
+    }
+}
+
+impl Drop for LuaRuntime {
+    fn drop(&mut self) {
+        self.abort_background_tasks();
     }
 }
 
@@ -2708,6 +2796,7 @@ pub struct LuaRuntimePool {
     pub routes: RouteRegistry,
     serve_port_override: Arc<Mutex<Option<u16>>>,
     metrics: Arc<BoltMetrics>,
+    shutdown: Arc<AtomicBool>,
 }
 
 struct WorkerHandle {
@@ -2722,6 +2811,7 @@ enum WorkerCommand {
     Run(Box<dyn WorkerJob>),
     AbortBackgroundTasks,
     ClearRoutes,
+    Shutdown,
 }
 
 struct BootstrapOutcome {
@@ -2772,9 +2862,11 @@ impl LuaRuntimePool {
             db,
             BoltMetrics::new(),
             Arc::new(CacheStore::memory(3600, BoltMetrics::new())),
+            50,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_metrics(
         size: usize,
         app_root: PathBuf,
@@ -2782,10 +2874,14 @@ impl LuaRuntimePool {
         db: Option<Arc<DbPool>>,
         metrics: Arc<BoltMetrics>,
         cache: Arc<CacheStore>,
+        max_execution_ms: u64,
     ) -> Result<Self> {
         let size = size.max(1);
+        let runtime_handle = tokio::runtime::Handle::try_current().ok();
+        let queue = JobQueue::default();
+        let shutdown = Arc::new(AtomicBool::new(false));
         let mut workers = Vec::with_capacity(size);
-        for _ in 0..size {
+        for worker_index in 0..size {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkerCommand>(1);
             let root = app_root.clone();
             let view = view_engine.clone();
@@ -2793,6 +2889,10 @@ impl LuaRuntimePool {
             let metrics = metrics.clone();
             let cache = cache.clone();
             let dispatch = tx.clone();
+            let runtime_handle = runtime_handle.clone();
+            let queue = queue.clone();
+            let worker_shutdown = shutdown.clone();
+            let background_tasks_enabled = worker_index == 0;
             std::thread::Builder::new()
                 .name("bolt-lua-worker".into())
                 .spawn(move || {
@@ -2803,12 +2903,19 @@ impl LuaRuntimePool {
                         db,
                         metrics,
                         cache,
+                        runtime_handle,
+                        queue,
+                        background_tasks_enabled,
+                        max_execution_ms,
                     ) {
                         Ok(runtime) => runtime,
                         Err(_) => return,
                     };
                     runtime.bind_dispatch(dispatch);
-                    while let Some(cmd) = rx.blocking_recv() {
+                    while !worker_shutdown.load(Ordering::Relaxed) {
+                        let Some(cmd) = rx.blocking_recv() else {
+                            break;
+                        };
                         match cmd {
                             WorkerCommand::Bootstrap { app_entry, ready } => {
                                 let result = runtime.with_lua(|_| {
@@ -2823,10 +2930,14 @@ impl LuaRuntimePool {
                                 let _ = ready.send(result);
                             }
                             WorkerCommand::Run(job) => {
-                                let _ = runtime.with_lua(|lua| job.run(lua));
+                                runtime.begin_execution();
+                                let result = runtime.with_lua(|lua| job.run(lua));
+                                runtime.end_execution();
+                                let _ = result;
                             }
                             WorkerCommand::AbortBackgroundTasks => runtime.abort_background_tasks(),
                             WorkerCommand::ClearRoutes => runtime.clear_routes(),
+                            WorkerCommand::Shutdown => break,
                         }
                     }
                 })
@@ -2840,6 +2951,7 @@ impl LuaRuntimePool {
             routes: RouteRegistry::new(),
             serve_port_override: Arc::new(Mutex::new(None)),
             metrics,
+            shutdown,
         })
     }
 
@@ -2967,6 +3079,17 @@ impl LuaRuntimePool {
         self.routes.clear();
         for worker in self.workers.iter() {
             let _ = worker.sender.blocking_send(WorkerCommand::ClearRoutes);
+        }
+    }
+}
+
+impl Drop for LuaRuntimePool {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        for worker in self.workers.iter() {
+            // Wake idle workers. If the channel is full, the loop observes the
+            // shutdown flag after finishing the currently queued command.
+            let _ = worker.sender.try_send(WorkerCommand::Shutdown);
         }
     }
 }
@@ -3437,13 +3560,19 @@ fn register_file_root(lua: &Lua, name: &str, root: PathBuf) -> Result<Table> {
 
 fn resolve_storage_path(root: &Path, rel: &str) -> Result<PathBuf> {
     let rel = rel.trim_start_matches('/');
-    let rel_path = Path::new(rel);
+    if rel.is_empty() {
+        return Err(anyhow::anyhow!("storage path cannot be empty"));
+    }
 
+    let rel_path = Path::new(rel);
     if rel_path.is_absolute()
         || rel_path.components().any(|component| {
             matches!(
                 component,
-                Component::ParentDir | Component::Prefix(_) | Component::RootDir
+                Component::ParentDir
+                    | Component::Prefix(_)
+                    | Component::RootDir
+                    | Component::CurDir
             )
         })
     {
@@ -3452,7 +3581,27 @@ fn resolve_storage_path(root: &Path, rel: &str) -> Result<PathBuf> {
         ));
     }
 
+    if let Some(name) = rel_path.file_name().and_then(|value| value.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if lower == "session.key"
+            || lower.starts_with("sessions.sqlite")
+            || lower == "db.sqlite"
+            || lower.starts_with("db.sqlite-")
+        {
+            return Err(anyhow::anyhow!(
+                "reserved storage file cannot be accessed through the file API"
+            ));
+        }
+    }
+
     Ok(root.join(rel_path))
+}
+
+fn ensure_not_storage_root(root: &Path, resolved: &Path) -> Result<()> {
+    if resolved == root {
+        return Err(anyhow::anyhow!("operation would affect the storage root"));
+    }
+    Ok(())
 }
 
 fn file_put(root: &Path, rel: &str, bytes: &[u8]) -> Result<String> {
@@ -3476,6 +3625,7 @@ fn file_exists(root: &Path, rel: &str) -> Result<bool> {
 
 fn file_delete(root: &Path, rel: &str) -> Result<bool> {
     let resolved = resolve_storage_path(root, rel)?;
+    ensure_not_storage_root(root, &resolved)?;
     if resolved.is_file() {
         std::fs::remove_file(&resolved)?;
         return Ok(true);
@@ -3490,6 +3640,8 @@ fn file_delete(root: &Path, rel: &str) -> Result<bool> {
 fn file_copy(root: &Path, src: &str, dst: &str) -> Result<String> {
     let resolved_src = resolve_storage_path(root, src)?;
     let resolved_dst = resolve_storage_path(root, dst)?;
+    ensure_not_storage_root(root, &resolved_src)?;
+    ensure_not_storage_root(root, &resolved_dst)?;
     if !resolved_src.exists() {
         return Err(anyhow::anyhow!("source not found"));
     }
@@ -3515,6 +3667,8 @@ fn file_copy(root: &Path, src: &str, dst: &str) -> Result<String> {
 fn file_move(root: &Path, src: &str, dst: &str) -> Result<String> {
     let resolved_src = resolve_storage_path(root, src)?;
     let resolved_dst = resolve_storage_path(root, dst)?;
+    ensure_not_storage_root(root, &resolved_src)?;
+    ensure_not_storage_root(root, &resolved_dst)?;
     if !resolved_src.exists() {
         return Err(anyhow::anyhow!("source not found"));
     }
@@ -3706,37 +3860,74 @@ fn make_log_method(lua: &Lua, level: &'static str) -> mlua::Result<Function> {
     )
 }
 
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
 fn parse_duration(spec: &str) -> Result<std::time::Duration, String> {
     let spec = spec.trim();
-    if let Some(n) = spec.strip_suffix('s') {
-        let secs: u64 = n
-            .trim()
-            .parse()
-            .map_err(|_| "invalid duration".to_string())?;
-        return Ok(std::time::Duration::from_secs(secs));
+    let (value, multiplier) = if let Some(n) = spec.strip_suffix('s') {
+        (n, 1u64)
+    } else if let Some(n) = spec.strip_suffix('m') {
+        (n, 60u64)
+    } else if let Some(n) = spec.strip_suffix('h') {
+        (n, 3600u64)
+    } else {
+        return Err("duration must end with s, m, or h".into());
+    };
+    let value: u64 = value
+        .trim()
+        .parse()
+        .map_err(|_| "invalid duration".to_string())?;
+    if value == 0 {
+        return Err("duration must be greater than zero".into());
     }
-    if let Some(n) = spec.strip_suffix('m') {
-        let m: u64 = n
-            .trim()
-            .parse()
-            .map_err(|_| "invalid duration".to_string())?;
-        return Ok(std::time::Duration::from_secs(m * 60));
-    }
-    if let Some(n) = spec.strip_suffix('h') {
-        let h: u64 = n
-            .trim()
-            .parse()
-            .map_err(|_| "invalid duration".to_string())?;
-        return Ok(std::time::Duration::from_secs(h * 3600));
-    }
-    Err("duration must end with s, m, or h".into())
+    let seconds = value
+        .checked_mul(multiplier)
+        .ok_or_else(|| "duration is too large".to_string())?;
+    Ok(std::time::Duration::from_secs(seconds))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::CacheStore;
+    use super::{resolve_storage_path, CacheStore, LuaRuntime};
+    use crate::registry::RouteRegistry;
     use bolt_core::{BoltMetrics, CacheDriver, CacheSection};
+    use bolt_view::ViewEngine;
     use serde_json::json;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_root(prefix: &str) -> std::path::PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time went backwards")
+            .as_nanos();
+        std::env::temp_dir().join(format!("{prefix}-{stamp}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn storage_paths_reject_roots_traversal_and_reserved_files() {
+        let root = test_root("bolt-storage-paths");
+        std::fs::create_dir_all(&root).expect("create root");
+
+        assert!(resolve_storage_path(&root, "").is_err());
+        assert!(resolve_storage_path(&root, ".").is_err());
+        assert!(resolve_storage_path(&root, "../escape").is_err());
+        assert!(resolve_storage_path(&root, "session.key").is_err());
+        assert!(resolve_storage_path(&root, "SESSION.KEY").is_err());
+        assert!(resolve_storage_path(&root, "sessions.sqlite").is_err());
+        assert!(resolve_storage_path(&root, "db.sqlite").is_err());
+        assert_eq!(
+            resolve_storage_path(&root, "uploads/file.txt").expect("valid path"),
+            root.join("uploads/file.txt")
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn memory_cache_supports_set_get_has_flush_and_remember_defaults() {
@@ -3760,6 +3951,66 @@ mod tests {
         cache.set("first", json!(1), None).expect("set first");
         cache.set("second", json!(2), None).expect("set second");
         assert_eq!(cache.flush().expect("flush cache"), 3);
+        assert!(cache.set("huge", json!(1), Some(u64::MAX)).is_err());
+    }
+
+    #[tokio::test]
+    async fn scheduled_tasks_and_queue_consumers_boot_with_a_tokio_handle() {
+        let root = test_root("bolt-background-tasks");
+        let views = root.join("views");
+        std::fs::create_dir_all(&views).expect("create views");
+        std::fs::write(views.join("sample.html"), "ok").expect("write template");
+        let app = root.join("app");
+        std::fs::create_dir_all(&app).expect("create app");
+        std::fs::write(
+            app.join("app.lua"),
+            r#"
+            every("1h", function() end)
+            queue.consume("test", function() end)
+            "#,
+        )
+        .expect("write app");
+
+        let view = Arc::new(ViewEngine::new(&views, "/assets/").expect("create view engine"));
+        let metrics = BoltMetrics::new();
+        let pool = super::LuaRuntimePool::new_with_metrics(
+            2,
+            root.clone(),
+            view,
+            None,
+            metrics.clone(),
+            Arc::new(CacheStore::memory(60, metrics)),
+            50,
+        )
+        .expect("create runtime pool");
+        pool.bootstrap(&app.join("app.lua"))
+            .await
+            .expect("bootstrap background tasks");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn execution_timeout_interrupts_an_infinite_lua_loop() {
+        let root = test_root("bolt-execution-timeout");
+        let views = root.join("views");
+        std::fs::create_dir_all(&views).expect("create views");
+        std::fs::write(views.join("sample.html"), "ok").expect("write template");
+        let view = Arc::new(ViewEngine::new(&views, "/assets/").expect("create view engine"));
+        let runtime = LuaRuntime::new(root.clone(), RouteRegistry::new(), view, None)
+            .expect("create runtime");
+
+        runtime.begin_execution();
+        let result = runtime.with_lua(|lua| {
+            lua.load("while true do end")
+                .exec()
+                .map_err(anyhow::Error::from)
+        });
+        runtime.end_execution();
+
+        assert!(result.is_err(), "infinite Lua loop should time out");
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

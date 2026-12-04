@@ -198,6 +198,10 @@ end)
 
 ## Download Example
 
+`Response:download(path)` is restricted to `storage/` and `public/`, rejects
+absolute and parent paths, protects the session key/database, and caps files at
+64 MiB.
+
 ```lua
 Route:get("/download/:file", function(req)
     local filepath = Path:join("uploads", req.params.file)

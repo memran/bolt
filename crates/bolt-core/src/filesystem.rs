@@ -62,6 +62,11 @@ impl AppFilesystem {
 
     pub fn delete(&self, rel: &str) -> Result<bool> {
         let resolved = self.resolve(rel)?;
+        if resolved == self.root {
+            return Err(anyhow::anyhow!(
+                "operation would affect the filesystem root"
+            ));
+        }
         if resolved.is_file() {
             fs::remove_file(&resolved).with_context(|| format!("remove {}", resolved.display()))?;
             return Ok(true);
@@ -77,6 +82,11 @@ impl AppFilesystem {
     pub fn copy(&self, src: &str, dst: &str) -> Result<String> {
         let resolved_src = self.resolve(src)?;
         let resolved_dst = self.resolve(dst)?;
+        if resolved_src == self.root || resolved_dst == self.root {
+            return Err(anyhow::anyhow!(
+                "operation would affect the filesystem root"
+            ));
+        }
         if !resolved_src.exists() {
             return Err(anyhow::anyhow!("source not found"));
         }
@@ -103,6 +113,11 @@ impl AppFilesystem {
     pub fn move_path(&self, src: &str, dst: &str) -> Result<String> {
         let resolved_src = self.resolve(src)?;
         let resolved_dst = self.resolve(dst)?;
+        if resolved_src == self.root || resolved_dst == self.root {
+            return Err(anyhow::anyhow!(
+                "operation would affect the filesystem root"
+            ));
+        }
         if !resolved_src.exists() {
             return Err(anyhow::anyhow!("source not found"));
         }
@@ -157,13 +172,19 @@ impl AppFilesystem {
 
 pub fn resolve_relative_path(root: &Path, rel: &str) -> Result<PathBuf> {
     let rel = rel.trim_start_matches('/');
+    if rel.is_empty() {
+        return Err(anyhow::anyhow!("storage path cannot be empty"));
+    }
     let rel_path = Path::new(rel);
 
     if rel_path.is_absolute()
         || rel_path.components().any(|component| {
             matches!(
                 component,
-                Component::ParentDir | Component::Prefix(_) | Component::RootDir
+                Component::ParentDir
+                    | Component::Prefix(_)
+                    | Component::RootDir
+                    | Component::CurDir
             )
         })
     {
@@ -191,4 +212,36 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_relative_path, AppFilesystem};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn relative_paths_reject_roots_traversal_and_dot() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time went backwards")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "bolt-filesystem-paths-{stamp}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create root");
+
+        assert!(resolve_relative_path(&root, "").is_err());
+        assert!(resolve_relative_path(&root, ".").is_err());
+        assert!(resolve_relative_path(&root, "../escape").is_err());
+        assert_eq!(
+            resolve_relative_path(&root, "uploads/file.txt").expect("valid path"),
+            root.join("uploads/file.txt")
+        );
+
+        let filesystem = AppFilesystem::new(&root);
+        assert!(filesystem.delete("").is_err());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

@@ -58,7 +58,8 @@ end)
 - Queues are **in-process and in-memory**. Jobs are lost if the process stops.
 - Each named queue supports one consumer at a time. Calling `consume` again replaces the previous consumer.
 - Jobs are processed sequentially within a queue. There is no parallel processing or retry logic yet.
-- If no consumer is registered for a queue name, pushed jobs are silently dropped with a warning log.
+- Background consumers and scheduled tasks are installed once for the process (on the primary Lua VM), so registering them at boot works with multiple workers.
+- `queue.push` raises a Lua error when no consumer is registered or the bounded queue (1024 jobs) is full. Check the result if you need to handle backpressure.
 
 ## Scheduled Tasks
 

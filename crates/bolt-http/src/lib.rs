@@ -20,7 +20,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tower::service_fn;
 use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
@@ -105,6 +105,7 @@ pub async fn run_project(root: PathBuf, dev: bool, profile: Option<&str>) -> Res
         db.clone(),
         metrics.clone(),
         cache.clone(),
+        config.lua.max_execution_ms,
     )
     .map_err(|e| BoltError::lua(e).with_context("initialize Lua runtime pool"))?;
     lua_pool
@@ -160,13 +161,25 @@ pub async fn run_project(root: PathBuf, dev: bool, profile: Option<&str>) -> Res
                     driver = ?session_cfg.driver,
                     "session backend not implemented yet, using in-memory sessions"
                 );
-                crate::session::SessionStore::new_memory(
-                    root.clone(),
-                    session_cfg.lifetime_minutes,
-                )
+                crate::session::SessionStore::new_memory(root.clone(), session_cfg.lifetime_minutes)
             }
         };
         let _ = store.cleanup_expired().await;
+        let cleanup_store = store.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(300));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if let Err(error) = cleanup_store.cleanup_expired().await {
+                    tracing::warn!(
+                        target = "bolt.session",
+                        error = %error,
+                        "periodic session cleanup failed"
+                    );
+                }
+            }
+        });
         Some(crate::session::SessionRuntime {
             config: crate::session::SessionConfig {
                 cookie_name: session_cfg.cookie_name,
@@ -488,6 +501,7 @@ async fn dispatch_request(
     let query_raw = original.query().unwrap_or("").to_string();
     let route_ctx_for_worker = route_ctx.clone();
     let state_view = state.view.clone();
+    let download_root = state.root.clone();
     let method_for_worker = method_label.clone();
     let path_for_worker = path.clone();
     let metrics_for_worker = metrics.clone();
@@ -530,6 +544,7 @@ async fn dispatch_request(
             let response = response::lua_value_to_response(
                 lua,
                 &state_view,
+                &download_root,
                 Some(metrics_for_worker_in_worker.clone()),
                 out,
             )
@@ -648,14 +663,13 @@ async fn handle_not_found(
     let path_for_worker = path.clone();
     let route_ctx_for_worker = route_ctx.clone();
     let state_view = state.view.clone();
-    let state_owned = state.clone();
+    let download_root = state.root.clone();
     let metrics = state.metrics.clone();
     let metrics_for_worker = metrics.clone();
     let response = state
         .lua
         .run_on_next_worker(move |lua| {
             let metrics = metrics_for_worker.clone();
-            let _state = state_owned.clone();
             if let Ok(bolt) = lua.globals().get::<Table>("_bolt") {
                 if let Ok(handler) = bolt.get::<Function>("not_found") {
                     let req = build_req_table(
@@ -678,6 +692,7 @@ async fn handle_not_found(
                         return response::lua_value_to_response(
                             lua,
                             &state_view,
+                            &download_root,
                             Some(metrics.clone()),
                             out,
                         )
@@ -1112,14 +1127,43 @@ fn parse_query(q: &str) -> serde_json::Map<String, serde_json::Value> {
     }
     for pair in q.split('&') {
         let mut it = pair.splitn(2, '=');
-        let k = it.next().unwrap_or("").to_string();
-        let v = it.next().unwrap_or("").to_string();
+        let k = percent_decode(it.next().unwrap_or(""));
+        let v = percent_decode(it.next().unwrap_or(""));
         if k.is_empty() {
             continue;
         }
         out.insert(k, serde_json::Value::String(v));
     }
     out
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
+                if let Some(byte) = hex.and_then(|value| u8::from_str_radix(value, 16).ok()) {
+                    out.push(byte);
+                    index += 3;
+                } else {
+                    out.push(bytes[index]);
+                    index += 1;
+                }
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn request_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -1801,9 +1845,17 @@ fn build_req_table(
     t.set(
         "validate",
         lua.create_function(move |lua, (_req, rules): (Table, Value)| {
-            let input_j: serde_json::Value = body_for_validate
-                .json()
-                .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
+            let input_j: serde_json::Value = match body_for_validate.json() {
+                Ok(value) => value,
+                Err(error) => {
+                    let out = lua.create_table()?;
+                    out.set("ok", false)?;
+                    let errors = lua.create_table()?;
+                    errors.set("_base", format!("invalid JSON body: {error}"))?;
+                    out.set("errors", errors)?;
+                    return Ok(out);
+                }
+            };
             let rules_j: serde_json::Value = lua.from_value(rules)?;
             let res = bolt_lua::validate_object(&input_j, &rules_j);
             let out = lua.create_table()?;
@@ -1839,7 +1891,7 @@ mod tests {
     use http_body_util::BodyExt;
     use mlua::ObjectLike;
     use serde_json::json;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1885,6 +1937,7 @@ env = "dev"
             None,
             metrics.clone(),
             cache,
+            50,
         )
         .expect("create runtime pool");
         let session_cfg = SessionConfig {
@@ -1921,6 +1974,23 @@ env = "dev"
         )
         .expect("write template");
         ViewEngine::new(&views, "/assets/").expect("create view engine")
+    }
+
+    #[test]
+    fn query_values_are_percent_and_plus_decoded() {
+        let query = parse_query("name=Ada+Lovelace&email=ada%40example.com&empty=");
+        assert_eq!(
+            query.get("name").and_then(|value| value.as_str()),
+            Some("Ada Lovelace")
+        );
+        assert_eq!(
+            query.get("email").and_then(|value| value.as_str()),
+            Some("ada@example.com")
+        );
+        assert_eq!(
+            query.get("empty").and_then(|value| value.as_str()),
+            Some("")
+        );
     }
 
     #[test]
@@ -2219,6 +2289,7 @@ env = "dev"
         let http_response = lua_value_to_response(
             &lua,
             &view,
+            Path::new("."),
             Some(metrics.clone()),
             Value::Table(status_response),
         )
@@ -2235,6 +2306,7 @@ env = "dev"
         let http_response = lua_value_to_response(
             &lua,
             &view,
+            Path::new("."),
             Some(metrics.clone()),
             Value::Table(redirect_response),
         )

@@ -5,12 +5,16 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions},
     Row,
 };
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use std::{collections::HashMap, sync::RwLock};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, RwLock},
+};
 use uuid::Uuid;
 
 const HIDDEN_SESSION_KEY: &str = "_bolt_session";
@@ -33,23 +37,25 @@ pub struct SessionConfig {
     pub same_site: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SessionRuntime {
     pub config: SessionConfig,
     pub store: SessionStore,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum SessionStore {
     Memory {
         base: PathBuf,
         sessions: Arc<RwLock<HashMap<String, MemorySession>>>,
         lifetime_minutes: u64,
+        signing_key: Arc<Mutex<Option<Vec<u8>>>>,
     },
     Sqlite {
         base: PathBuf,
         pool: Arc<SqlitePool>,
         lifetime_minutes: u64,
+        signing_key: Arc<Mutex<Option<Vec<u8>>>>,
     },
 }
 
@@ -65,6 +71,7 @@ impl SessionStore {
             base,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             lifetime_minutes,
+            signing_key: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -95,6 +102,7 @@ impl SessionStore {
             base,
             pool: Arc::new(pool),
             lifetime_minutes,
+            signing_key: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -247,7 +255,9 @@ impl SessionStore {
                 lifetime_minutes,
                 ..
             } => {
-                let cutoff = system_time_secs(SystemTime::now())? - (*lifetime_minutes as i64) * 60;
+                let lifetime_seconds =
+                    lifetime_minutes.saturating_mul(60).min(i64::MAX as u64) as i64;
+                let cutoff = system_time_secs(SystemTime::now())?.saturating_sub(lifetime_seconds);
                 let result = sqlx::query("DELETE FROM bolt_sessions WHERE updated_at < ?")
                     .bind(cutoff)
                     .execute(pool.as_ref())
@@ -288,8 +298,7 @@ impl SessionStore {
             return Ok(None);
         };
         let key = self.signing_key()?;
-        let expected = sign_hex(&key, id.as_bytes());
-        if expected == sig {
+        if verify_hex(&key, id.as_bytes(), sig) {
             Ok(Some(id.to_string()))
         } else {
             Ok(None)
@@ -297,21 +306,85 @@ impl SessionStore {
     }
 
     fn signing_key(&self) -> Result<Vec<u8>> {
+        let cache = match self {
+            SessionStore::Memory { signing_key, .. } | SessionStore::Sqlite { signing_key, .. } => {
+                signing_key
+            }
+        };
+        let mut guard = cache
+            .lock()
+            .map_err(|e| anyhow::anyhow!("session key lock poisoned: {e}"))?;
+        if let Some(key) = guard.as_ref() {
+            return Ok(key.clone());
+        }
+        let key = self.load_or_create_signing_key()?;
+        *guard = Some(key.clone());
+        Ok(key)
+    }
+
+    fn load_or_create_signing_key(&self) -> Result<Vec<u8>> {
         let path = self.base().join("storage/session.key");
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("create session secret directory {}", parent.display()))?;
         }
 
-        if !path.exists() {
-            let secret = new_session_secret();
-            fs::write(&path, secret.as_bytes())
-                .with_context(|| format!("write session secret {}", path.display()))?;
-            return Ok(secret.into_bytes());
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+
+        match options.open(&path) {
+            Ok(mut file) => {
+                let secret = new_session_secret();
+                file.write_all(secret.as_bytes())
+                    .with_context(|| format!("write session secret {}", path.display()))?;
+                file.flush()
+                    .with_context(|| format!("flush session secret {}", path.display()))?;
+                return Ok(secret.into_bytes());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("create session secret {}", path.display()));
+            }
+        }
+
+        if fs::symlink_metadata(&path)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(anyhow::anyhow!(
+                "session secret {} must not be a symlink",
+                path.display()
+            ));
         }
 
         let secret =
             fs::read(&path).with_context(|| format!("read session secret {}", path.display()))?;
+        if secret.is_empty() {
+            return Err(anyhow::anyhow!(
+                "session secret {} is empty; delete it and restart",
+                path.display()
+            ));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path)
+                .with_context(|| format!("inspect session secret {}", path.display()))?
+                .permissions()
+                .mode();
+            if mode & 0o077 != 0 {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                    .with_context(|| format!("restrict session secret {}", path.display()))?;
+            }
+        }
+
         Ok(secret)
     }
 
@@ -411,6 +484,32 @@ fn sign_hex(key: &[u8], message: &[u8]) -> String {
     mac.update(message);
     let bytes = mac.finalize().into_bytes();
     hex_encode(&bytes)
+}
+
+fn verify_hex(key: &[u8], message: &[u8], signature: &str) -> bool {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+
+    let Some(signature) = hex_decode(signature) else {
+        return false;
+    };
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC key");
+    mac.update(message);
+    mac.verify_slice(&signature).is_ok()
+}
+
+fn hex_decode(input: &str) -> Option<Vec<u8>> {
+    if input.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        out.push(((high << 4) | low) as u8);
+    }
+    Some(out)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
