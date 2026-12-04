@@ -44,7 +44,7 @@ Bolt is a Rust workspace that serves Lua business apps. Rust owns HTTP, views, d
 - The static site lives in `site/` and is deployed to GitHub Pages by `.github/workflows/pages.yml` on pushes to `main` or `master` that touch `site/**`.
 - Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds `bolt-cli` for Linux x86_64/aarch64, macOS Intel/Apple Silicon, and Windows x86_64, then publishes archives plus `SHA256SUMS` to the GitHub release.
 - `site/install.sh` and `site/install.ps1` download the latest (or `BOLT_VERSION`) archive for the detected platform. Keep their target names and asset naming in sync with the release workflow.
-- The Pages workflow rewrites `memran/bolt` to the actual repository slug before deploying, so forks keep working install links.
+- The Pages workflow rewrites `memran/bolt` to the actual repository slug before deploying, so forks keep working install links. A fresh fork must enable Pages once (Settings → Pages → Source: GitHub Actions); the default workflow token cannot create the Pages site.
 
 ## Change map
 
