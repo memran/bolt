@@ -220,7 +220,7 @@ pub async fn run_project(root: PathBuf, dev: bool, profile: Option<&str>) -> Res
     let addr: SocketAddr = format!("{host}:{port}").parse().map_err(|e| {
         BoltError::io(e).with_context(format!("invalid listen address {host}:{port}"))
     })?;
-    tracing::info!("Bolt listening on http://{addr}");
+    tracing::info!("Bolt listening on {}", listen_url(addr));
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| BoltError::io(e).with_context("bind server socket"))?;
@@ -231,6 +231,15 @@ pub async fn run_project(root: PathBuf, dev: bool, profile: Option<&str>) -> Res
     .await
     .map_err(|e| BoltError::io(e).with_context("serve HTTP app"))?;
     Ok(())
+}
+
+fn listen_url(addr: SocketAddr) -> String {
+    if addr.ip().is_unspecified() {
+        let local_ip = if addr.is_ipv6() { "[::1]" } else { "127.0.0.1" };
+        format!("http://{addr} (browse: http://{local_ip}:{})", addr.port())
+    } else {
+        format!("http://{addr}")
+    }
 }
 
 fn build_router(
@@ -2739,5 +2748,21 @@ env = "dev"
         let html = String::from_utf8(body.to_vec()).expect("body utf8");
         assert!(html.contains("Bolt 404"));
         assert!(html.contains("/missing"));
+    }
+
+    #[test]
+    fn listen_url_shows_a_browsable_address_for_wildcard_binds() {
+        assert_eq!(
+            listen_url("0.0.0.0:3000".parse().expect("ipv4 addr")),
+            "http://0.0.0.0:3000 (browse: http://127.0.0.1:3000)"
+        );
+        assert_eq!(
+            listen_url("[::]:3000".parse().expect("ipv6 addr")),
+            "http://[::]:3000 (browse: http://[::1]:3000)"
+        );
+        assert_eq!(
+            listen_url("127.0.0.1:3000".parse().expect("localhost addr")),
+            "http://127.0.0.1:3000"
+        );
     }
 }

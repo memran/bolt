@@ -190,7 +190,7 @@ name = "{name}"
 env = "prod"
 
 [server]
-host = "0.0.0.0"
+host = "127.0.0.1"
 port = 3000
 workers = "auto"
 trace_http = false
@@ -251,7 +251,7 @@ name = "{name}"
 env = "dev"
 
 [server]
-host = "0.0.0.0"
+host = "127.0.0.1"
 port = 3000
 workers = "auto"
 trace_http = true
@@ -312,7 +312,7 @@ name = "{name}"
 env = "bench"
 
 [server]
-host = "0.0.0.0"
+host = "127.0.0.1"
 port = 3000
 workers = "auto"
 benchmark = true

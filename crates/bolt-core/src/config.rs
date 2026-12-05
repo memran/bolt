@@ -79,7 +79,7 @@ impl Default for ServerSection {
 }
 
 fn default_host() -> String {
-    "0.0.0.0".into()
+    "127.0.0.1".into()
 }
 
 fn default_port() -> u16 {
@@ -710,6 +710,12 @@ fn profile_path(root: &Path, file_name: &str) -> PathBuf {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn server_host_defaults_to_localhost() {
+        let config = ServerSection::default();
+        assert_eq!(config.host, "127.0.0.1");
+    }
 
     #[test]
     fn server_workers_deserializes_from_toml() {

@@ -109,6 +109,8 @@ dir = "public"
 | `static.prefix` | URL prefix for static files | `"/assets"` |
 | `static.dir` | Static file directory | `"public"` |
 
+Bolt binds to `127.0.0.1` by default, so the server is only reachable from the same machine. Set `server.host = "0.0.0.0"` when Bolt runs in a container or must accept connections from other hosts.
+
 For production runs, `server.workers = "auto"` is the default. Set `server.trace_http = true` only when you want request-level tracing.
 
 If you want a zero-Lua comparison endpoint for `/api/ping`, set `server.zero_lua_ping = true`. That bypasses the Lua route handler and returns a Rust-generated JSON response.
