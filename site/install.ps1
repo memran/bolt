@@ -14,17 +14,30 @@ $InstallDir = if ($env:BOLT_INSTALL_DIR) {
   Join-Path $env:LOCALAPPDATA "Programs\bolt\bin"
 }
 
-$architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
-switch ($architecture) {
-  "X64" {
+# Do not use [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.
+# In interactive Windows PowerShell 5.1, PSReadLine (loaded by default) defines a
+# public type with that same name that has no OSArchitecture member, so the
+# lookup returns $null. Environment variables work in every supported host.
+$processorArchitecture = if ($env:PROCESSOR_ARCHITEW6432) {
+  $env:PROCESSOR_ARCHITEW6432
+} else {
+  $env:PROCESSOR_ARCHITECTURE
+}
+$processorArchitecture = "$processorArchitecture".Trim()
+
+switch ($processorArchitecture) {
+  "AMD64" {
     $Target = "x86_64-pc-windows-msvc"
   }
-  "Arm64" {
+  "ARM64" {
     Write-Warning "No native Windows ARM64 build is published yet; installing the x64 build (runs under emulation)."
     $Target = "x86_64-pc-windows-msvc"
   }
+  "X86" {
+    throw "Bolt's Windows release is 64-bit only; 32-bit Windows is not supported."
+  }
   default {
-    throw "Unsupported Windows architecture: $architecture."
+    throw "Unsupported Windows architecture: '$processorArchitecture' (PROCESSOR_ARCHITECTURE='$env:PROCESSOR_ARCHITECTURE', PROCESSOR_ARCHITEW6432='$env:PROCESSOR_ARCHITEW6432')."
   }
 }
 
